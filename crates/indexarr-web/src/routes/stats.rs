@@ -1,4 +1,5 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 use axum::Router;
 use axum::extract::{Query, State};
@@ -12,13 +13,13 @@ use crate::state::AppState;
 
 // --- Stats ---
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct SourceCount {
     source: String,
     count: i64,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ResolverSourceStats {
     source: String,
     attempts: i64,
@@ -33,13 +34,17 @@ pub struct ResolverSourceStats {
     average_duration_ms: f64,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ContentTypeCount {
     content_type: String,
     count: i64,
 }
 
-#[derive(Debug, Serialize)]
+static STATS_CACHE: OnceLock<tokio::sync::RwLock<Option<(Instant, StatsResponse)>>> =
+    OnceLock::new();
+const STATS_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(10);
+
+#[derive(Debug, Clone, Serialize)]
 pub struct StatsResponse {
     total: i64,
     resolved: i64,
@@ -59,43 +64,41 @@ pub struct StatsResponse {
 async fn get_stats(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<StatsResponse>, (axum::http::StatusCode, String)> {
+    let cache = STATS_CACHE.get_or_init(|| tokio::sync::RwLock::new(None));
+    {
+        let guard = cache.read().await;
+        if let Some((captured_at, cached)) = guard.as_ref()
+            && captured_at.elapsed() < STATS_CACHE_TTL
+        {
+            return Ok(Json(cached.clone()));
+        }
+    }
+
     let pool = &state.pool;
 
-    let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM torrents")
-        .fetch_one(pool)
-        .await
-        .map_err(db_err)?;
-    let resolved: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM torrents WHERE resolved_at IS NOT NULL")
-            .fetch_one(pool)
-            .await
-            .map_err(db_err)?;
-    let no_peers: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM torrents WHERE no_peers IS TRUE")
-        .fetch_one(pool)
-        .await
-        .map_err(db_err)?;
-    let dead: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM torrents WHERE resolved_at IS NULL AND no_peers IS TRUE",
+    let counts = sqlx::query(
+        "SELECT \
+           COUNT(*) AS total, \
+           COUNT(*) FILTER (WHERE resolved_at IS NOT NULL) AS resolved, \
+           COUNT(*) FILTER (WHERE no_peers IS TRUE) AS no_peers, \
+           COUNT(*) FILTER (WHERE resolved_at IS NULL AND no_peers IS TRUE) AS dead, \
+           COUNT(*) FILTER (WHERE private IS TRUE) AS private, \
+           COUNT(*) FILTER (WHERE nfo IS NOT NULL) AS with_nfo, \
+           COUNT(*) FILTER (WHERE announced_at IS NOT NULL) AS announced_count, \
+           COUNT(*) FILTER (WHERE announced_at IS NULL AND name IS NOT NULL AND no_peers IS NOT TRUE) AS pending_announce_count \
+         FROM torrents",
     )
     .fetch_one(pool)
     .await
     .map_err(db_err)?;
-    let private: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM torrents WHERE private IS TRUE")
-        .fetch_one(pool)
-        .await
-        .map_err(db_err)?;
-    let with_nfo: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM torrents WHERE nfo IS NOT NULL")
-        .fetch_one(pool)
-        .await
-        .map_err(db_err)?;
-    let announced_count: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM torrents WHERE announced_at IS NOT NULL")
-            .fetch_one(pool)
-            .await
-            .map_err(db_err)?;
-    let pending_announce_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM torrents WHERE announced_at IS NULL AND name IS NOT NULL AND no_peers IS NOT TRUE"
-    ).fetch_one(pool).await.map_err(db_err)?;
+    let total: i64 = counts.get("total");
+    let resolved: i64 = counts.get("resolved");
+    let no_peers: i64 = counts.get("no_peers");
+    let dead: i64 = counts.get("dead");
+    let private: i64 = counts.get("private");
+    let with_nfo: i64 = counts.get("with_nfo");
+    let announced_count: i64 = counts.get("announced_count");
+    let pending_announce_count: i64 = counts.get("pending_announce_count");
 
     let src_rows = sqlx::query(
         "SELECT source, COUNT(*) as cnt FROM torrents GROUP BY source ORDER BY cnt DESC",
@@ -142,7 +145,7 @@ async fn get_stats(
     let unresolved = total - resolved;
     let pending = unresolved - dead;
 
-    Ok(Json(StatsResponse {
+    let resp = StatsResponse {
         total,
         resolved,
         unresolved,
@@ -156,7 +159,12 @@ async fn get_stats(
         by_source,
         resolver_last_hour_by_source,
         by_content_type,
-    }))
+    };
+    {
+        let mut guard = cache.write().await;
+        *guard = Some((Instant::now(), resp.clone()));
+    }
+    Ok(Json(resp))
 }
 
 // --- Trending ---
