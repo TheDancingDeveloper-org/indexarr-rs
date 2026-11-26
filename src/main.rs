@@ -174,17 +174,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::util::SubscriberInitExt;
 
-    // Always write logs to data/indexarr.log so they survive a closed console window
+    // Always write logs to data/indexarr.log with a 10 MiB rotation cap so disk stays bounded
     let data_dir = std::path::PathBuf::from(&settings.data_dir);
     let _ = std::fs::create_dir_all(&data_dir);
-    let file_layer = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(data_dir.join("indexarr.log"))
+    let file_layer = RotatingFileWriter::open(data_dir.join("indexarr.log"), 10 * 1024 * 1024)
         .ok()
-        .map(|f| {
+        .map(|w| {
             tracing_subscriber::fmt::layer()
-                .with_writer(std::sync::Mutex::new(f))
+                .with_writer(std::sync::Mutex::new(w))
                 .with_ansi(false)
         });
 
@@ -575,9 +572,72 @@ fn log_identity(identity: &ContributorIdentity, is_new: bool, recovery_key: Opti
     }
 }
 
+struct RotatingFileWriter {
+    path: std::path::PathBuf,
+    backup_path: std::path::PathBuf,
+    max_bytes: u64,
+    written: u64,
+    file: std::fs::File,
+}
+
+impl RotatingFileWriter {
+    fn open(path: std::path::PathBuf, max_bytes: u64) -> std::io::Result<Self> {
+        let mut backup_os = path.as_os_str().to_os_string();
+        backup_os.push(".1");
+        let backup_path = std::path::PathBuf::from(backup_os);
+
+        if let Ok(meta) = std::fs::metadata(&path)
+            && meta.len() >= max_bytes
+        {
+            let _ = std::fs::rename(&path, &backup_path);
+        }
+
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)?;
+        let written = file.metadata().map(|m| m.len()).unwrap_or(0);
+
+        Ok(Self {
+            path,
+            backup_path,
+            max_bytes,
+            written,
+            file,
+        })
+    }
+
+    fn rotate(&mut self) -> std::io::Result<()> {
+        let _ = std::fs::rename(&self.path, &self.backup_path);
+        self.file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&self.path)?;
+        self.written = 0;
+        Ok(())
+    }
+}
+
+impl std::io::Write for RotatingFileWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.written >= self.max_bytes {
+            self.rotate()?;
+        }
+        let n = self.file.write(buf)?;
+        self.written = self.written.saturating_add(n as u64);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::crawler_requested;
+    use super::{RotatingFileWriter, crawler_requested};
+    use std::io::Write;
 
     #[test]
     fn dht_crawler_uses_the_bep51_discovery_path() {
@@ -587,5 +647,26 @@ mod tests {
     #[test]
     fn legacy_bep51_worker_name_remains_supported() {
         assert!(crawler_requested(&["bep51_sampler".to_string()]));
+    }
+
+    #[test]
+    fn rotating_log_writer_caps_file_size() {
+        let dir = std::env::temp_dir().join(format!("indexarr-log-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("indexarr.log");
+
+        let mut writer = RotatingFileWriter::open(log_path.clone(), 16).unwrap();
+        writer.write_all(b"0123456789abcdef").unwrap();
+        writer.write_all(b"next").unwrap();
+        writer.flush().unwrap();
+
+        assert_eq!(std::fs::read(&log_path).unwrap(), b"next");
+        assert_eq!(
+            std::fs::read(dir.join("indexarr.log.1")).unwrap(),
+            b"0123456789abcdef"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

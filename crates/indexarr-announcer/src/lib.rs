@@ -38,6 +38,8 @@ pub struct TorrentAnnouncer {
     peer_id: Id20,
     /// Lazily initialized in `run()` because UdpTrackerClient::new is async.
     udp_client: Option<UdpTrackerClient>,
+    /// Shared HTTP client reused across scrapes instead of rebuilding TLS roots per torrent.
+    http_client: Option<reqwest::Client>,
 }
 
 #[derive(Clone)]
@@ -81,6 +83,11 @@ impl TorrentAnnouncer {
         let mut bytes = [0u8; 20];
         bytes[..8].copy_from_slice(b"-IDXR01-");
         rand::fill(&mut bytes[8..]);
+        let http_client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .map_err(|e| tracing::warn!(error = %e, "announcer: HTTP client init failed, UDP-only"))
+            .ok();
         Self {
             pool,
             settings: config,
@@ -89,6 +96,7 @@ impl TorrentAnnouncer {
             start_time: Instant::now(),
             peer_id: Id20::new(bytes),
             udp_client: None,
+            http_client,
         }
     }
 
@@ -218,6 +226,7 @@ impl TorrentAnnouncer {
             let (seeds, peers) = scrape_trackers(
                 &handle.info_hash,
                 &handle.trackers,
+                self.http_client.as_ref(),
                 self.udp_client.as_ref(),
                 self.peer_id,
                 self.settings.announce_port,
@@ -241,52 +250,41 @@ impl TorrentAnnouncer {
         harvested
     }
 
-    /// Persist harvest results to DB.
+    /// Persist harvest results to DB in a single batched UNNEST update.
     async fn persist_results(
         &mut self,
         results: &[(String, HarvestResult)],
     ) -> Result<(), sqlx::Error> {
-        for (hash, result) in results {
-            let has_activity = result.seeds > 0 || result.peers > 0;
-
-            if has_activity {
-                // Update with new counts
-                sqlx::query(
-                    "UPDATE torrents SET \
-                       seed_count = GREATEST(seed_count, $2), \
-                       peer_count = GREATEST(peer_count, $3), \
-                       announced_at = NOW(), \
-                       announce_miss = 0 \
-                     WHERE info_hash = $1",
-                )
-                .bind(hash)
-                .bind(result.seeds)
-                .bind(result.peers)
-                .execute(&self.pool)
-                .await?;
-            } else {
-                // 3-strike rule
-                let miss: Option<i32> = sqlx::query_scalar(
-                    "UPDATE torrents SET announce_miss = announce_miss + 1, announced_at = NOW() \
-                     WHERE info_hash = $1 RETURNING announce_miss",
-                )
-                .bind(hash)
-                .fetch_optional(&self.pool)
-                .await?;
-
-                if let Some(miss_count) = miss
-                    && miss_count >= 3
-                {
-                    sqlx::query("UPDATE torrents SET no_peers = TRUE WHERE info_hash = $1")
-                        .bind(hash)
-                        .execute(&self.pool)
-                        .await?;
-                    tracing::debug!(hash = %hash, misses = miss_count, "marked no_peers (3-strike)");
-                }
-            }
-
-            self.announced_count += 1;
+        if results.is_empty() {
+            return Ok(());
         }
+
+        let mut hashes = Vec::with_capacity(results.len());
+        let mut seeds = Vec::with_capacity(results.len());
+        let mut peers = Vec::with_capacity(results.len());
+        for (hash, result) in results {
+            hashes.push(hash.clone());
+            seeds.push(result.seeds);
+            peers.push(result.peers);
+        }
+
+        sqlx::query(
+            "UPDATE torrents AS t SET \
+               seed_count = CASE WHEN u.seeds > 0 OR u.peers > 0 THEN GREATEST(t.seed_count, u.seeds) ELSE t.seed_count END, \
+               peer_count = CASE WHEN u.seeds > 0 OR u.peers > 0 THEN GREATEST(t.peer_count, u.peers) ELSE t.peer_count END, \
+               announce_miss = CASE WHEN u.seeds > 0 OR u.peers > 0 THEN 0 ELSE t.announce_miss + 1 END, \
+               no_peers = CASE WHEN u.seeds = 0 AND u.peers = 0 AND t.announce_miss + 1 >= 3 THEN TRUE ELSE t.no_peers END, \
+               announced_at = NOW() \
+             FROM UNNEST($1::text[], $2::int4[], $3::int4[]) AS u(info_hash, seeds, peers) \
+             WHERE t.info_hash = u.info_hash",
+        )
+        .bind(&hashes)
+        .bind(&seeds)
+        .bind(&peers)
+        .execute(&self.pool)
+        .await?;
+
+        self.announced_count += results.len() as u64;
         Ok(())
     }
 }
@@ -326,6 +324,7 @@ fn parse_trackers(json: Option<serde_json::Value>, defaults: &[String]) -> Vec<S
 async fn scrape_trackers(
     info_hash: &str,
     trackers: &[String],
+    http_client: Option<&reqwest::Client>,
     udp_client: Option<&UdpTrackerClient>,
     peer_id: Id20,
     announce_port: u16,
@@ -338,17 +337,6 @@ async fn scrape_trackers(
     }
     let info_hash_id = Id20::new(hash_bytes.clone().try_into().unwrap_or([0u8; 20]));
 
-    let http_client = match reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .build()
-    {
-        Ok(client) => client,
-        Err(e) => {
-            tracing::warn!(error = %e, "skipping tracker scrape: cannot build HTTP client");
-            return (0, 0);
-        }
-    };
-
     let mut best = (0i32, 0i32);
     for tracker_url in trackers {
         let parsed = match Url::parse(tracker_url) {
@@ -356,7 +344,10 @@ async fn scrape_trackers(
             Err(_) => continue,
         };
         let result = match parsed.scheme() {
-            "http" | "https" => scrape_http(&http_client, tracker_url, &hash_bytes).await,
+            "http" | "https" => match http_client {
+                Some(client) => scrape_http(client, tracker_url, &hash_bytes).await,
+                None => None,
+            },
             "udp" => match udp_client {
                 Some(c) => scrape_udp(c, &parsed, info_hash_id, peer_id, announce_port).await,
                 None => None,

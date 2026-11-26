@@ -278,17 +278,15 @@ impl MetadataResolver {
                             }
                         }
                         Err(e) => {
-                            let (marked_dead, retry_at) =
-                                fail_or_schedule_retry(&pool, &job, peers.len(), max_attempts)
-                                    .await;
-                            record_attempt(
+                            let err_msg = e.last.to_string();
+                            let (marked_dead, retry_at) = record_failed_attempt(
                                 &pool,
                                 &job,
                                 peers.len(),
-                                false,
+                                max_attempts,
                                 e.summary,
                                 started.elapsed(),
-                                Some(&e.last.to_string()),
+                                &err_msg,
                             )
                             .await;
                             tracing::info!(
@@ -321,7 +319,7 @@ impl MetadataResolver {
             if last_event_prune.elapsed().as_secs() >= 1800 {
                 let _ = sqlx::query(
                     "DELETE FROM resolver_attempt_events \
-                     WHERE created_at < NOW() - INTERVAL '7 days'",
+                     WHERE created_at < NOW() - INTERVAL '24 hours'",
                 )
                 .execute(&self.pool)
                 .await;
@@ -491,23 +489,50 @@ fn should_mark_no_peers(
     candidate_peers == 0 && source == "bep51"
 }
 
-async fn fail_or_schedule_retry(
+async fn record_failed_attempt(
     pool: &PgPool,
     job: &ResolveJob,
     candidate_peers: usize,
     max_attempts: u32,
+    failures: PeerFailureSummary,
+    duration: Duration,
+    last_error: &str,
 ) -> (bool, Option<chrono::DateTime<chrono::Utc>>) {
-    if should_mark_no_peers(&job.source, job.attempt, max_attempts, candidate_peers) {
-        let _ = sqlx::query(
-            "UPDATE torrents              SET no_peers = TRUE, retry_after = NULL              WHERE info_hash = $1 AND resolved_at IS NULL",
-        )
-        .bind(&job.info_hash)
-        .execute(pool)
-        .await;
-        return (true, None);
-    }
+    let mark_dead = should_mark_no_peers(&job.source, job.attempt, max_attempts, candidate_peers);
+    let delay_secs = retry_delay_secs(job.attempt);
+    let retry_at: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
+        "WITH updated AS ( \
+           UPDATE torrents \
+           SET no_peers = CASE WHEN $2 THEN TRUE ELSE no_peers END, \
+               retry_after = CASE WHEN $2 THEN NULL ELSE NOW() + ($3 * INTERVAL '1 second') END \
+           WHERE info_hash = $1 AND resolved_at IS NULL \
+           RETURNING retry_after \
+         ), logged AS ( \
+           INSERT INTO resolver_attempt_events \
+             (info_hash, source, attempt, success, candidate_peers, connect_fail, \
+              no_bep10, timeout_fail, other_fail, duration_ms, last_error) \
+           VALUES ($1, $4, $5, FALSE, $6, $7, $8, $9, $10, $11, $12) \
+         ) \
+         SELECT retry_after FROM updated",
+    )
+    .bind(&job.info_hash)
+    .bind(mark_dead)
+    .bind(delay_secs)
+    .bind(&job.source)
+    .bind(job.attempt)
+    .bind(candidate_peers as i32)
+    .bind(failures.connect as i32)
+    .bind(failures.no_bep10 as i32)
+    .bind(failures.timeout as i32)
+    .bind(failures.other as i32)
+    .bind(duration.as_millis() as i64)
+    .bind(last_error)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten();
 
-    (false, schedule_retry(pool, job).await)
+    (mark_dead, retry_at)
 }
 
 fn retry_delay_secs(attempt: i32) -> i32 {
