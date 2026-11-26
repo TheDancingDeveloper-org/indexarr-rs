@@ -24,6 +24,7 @@ pub struct MetadataResolver {
     engine: Arc<DhtEngine>,
     workers: usize,
     timeout_secs: u64,
+    max_attempts: u32,
     save_files_threshold: u32,
     cancel: CancellationToken,
     /// Stable peer_id shared with `TrackerDiscovery` so trackers and peers see
@@ -64,11 +65,19 @@ impl MetadataResolver {
             engine,
             workers,
             timeout_secs,
+            max_attempts: 3,
             save_files_threshold,
             cancel,
             peer_id,
             tracker_discovery,
         }
+    }
+
+    /// Cap failed resolution attempts before marking an unresolved hash as
+    /// `no_peers` (dead). Passing `0` disables the cap and retries indefinitely.
+    pub fn with_max_attempts(mut self, max_attempts: u32) -> Self {
+        self.max_attempts = max_attempts;
+        self
     }
 
     /// Main resolver loop.
@@ -153,6 +162,7 @@ impl MetadataResolver {
 
                 let pool = self.pool.clone();
                 let timeout = self.timeout_secs;
+                let max_attempts = self.max_attempts;
                 let threshold = self.save_files_threshold;
                 let cancel = self.cancel.clone();
                 let peer_id = self.peer_id;
@@ -260,7 +270,9 @@ impl MetadataResolver {
                             }
                         }
                         Err(e) => {
-                            let retry_at = schedule_retry(&pool, &job).await;
+                            let (marked_dead, retry_at) =
+                                fail_or_schedule_retry(&pool, &job, peers.len(), max_attempts)
+                                    .await;
                             record_attempt(
                                 &pool,
                                 &job,
@@ -280,6 +292,7 @@ impl MetadataResolver {
                                 no_bep10 = e.summary.no_bep10,
                                 timeout_fail = e.summary.timeout,
                                 other_fail = e.summary.other,
+                                marked_dead,
                                 retry_at = ?retry_at,
                                 error = %e,
                                 "BEP 9 fetch failed"
@@ -326,7 +339,7 @@ impl MetadataResolver {
             "WITH \
              new_bep51 AS ( \
                SELECT info_hash FROM torrents \
-               WHERE resolved_at IS NULL AND source = 'bep51' \
+               WHERE resolved_at IS NULL AND no_peers IS NOT TRUE AND source = 'bep51' \
                  AND resolve_attempts = 0 \
                  AND (retry_after IS NULL OR retry_after <= NOW()) \
                ORDER BY observations DESC, discovered_at DESC \
@@ -341,7 +354,7 @@ impl MetadataResolver {
              ), \
              general AS ( \
                SELECT info_hash FROM torrents \
-               WHERE resolved_at IS NULL AND source != 'upload' \
+               WHERE resolved_at IS NULL AND no_peers IS NOT TRUE AND source != 'upload' \
                  AND (retry_after IS NULL OR retry_after <= NOW()) \
                  AND info_hash NOT IN (SELECT info_hash FROM new_bep51) \
                ORDER BY CASE WHEN source = 'announce' THEN 0 ELSE 1 END, \
@@ -350,7 +363,7 @@ impl MetadataResolver {
              ), \
              overflow AS ( \
                SELECT info_hash FROM torrents \
-               WHERE resolved_at IS NULL AND source != 'upload' \
+               WHERE resolved_at IS NULL AND no_peers IS NOT TRUE AND source != 'upload' \
                  AND (retry_after IS NULL OR retry_after <= NOW()) \
                  AND info_hash NOT IN (SELECT info_hash FROM new_bep51) \
                  AND info_hash NOT IN (SELECT info_hash FROM general) \
@@ -453,6 +466,40 @@ async fn schedule_retry(pool: &PgPool, job: &ResolveJob) -> Option<chrono::DateT
     .await
     .ok()
     .flatten()
+}
+
+fn should_mark_no_peers(
+    source: &str,
+    attempt: i32,
+    max_attempts: u32,
+    candidate_peers: usize,
+) -> bool {
+    if max_attempts == 0 {
+        return false;
+    }
+    if attempt >= max_attempts as i32 {
+        return true;
+    }
+    candidate_peers == 0 && source == "bep51"
+}
+
+async fn fail_or_schedule_retry(
+    pool: &PgPool,
+    job: &ResolveJob,
+    candidate_peers: usize,
+    max_attempts: u32,
+) -> (bool, Option<chrono::DateTime<chrono::Utc>>) {
+    if should_mark_no_peers(&job.source, job.attempt, max_attempts, candidate_peers) {
+        let _ = sqlx::query(
+            "UPDATE torrents              SET no_peers = TRUE, retry_after = NULL              WHERE info_hash = $1 AND resolved_at IS NULL",
+        )
+        .bind(&job.info_hash)
+        .execute(pool)
+        .await;
+        return (true, None);
+    }
+
+    (false, schedule_retry(pool, job).await)
 }
 
 fn retry_delay_secs(attempt: i32) -> i32 {
@@ -760,7 +807,7 @@ fn file_extension(path: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{fair_lane_limits, file_extension, retry_delay_secs};
+    use super::{fair_lane_limits, file_extension, retry_delay_secs, should_mark_no_peers};
 
     #[test]
     fn fair_scheduler_reserves_live_and_upload_lanes() {
@@ -772,6 +819,23 @@ mod tests {
         assert_eq!(fair_lane_limits(0), (0, 0, 0));
         assert_eq!(fair_lane_limits(1), (1, 1, 0));
         assert_eq!(fair_lane_limits(2), (1, 1, 0));
+    }
+
+    #[test]
+    fn dead_torrent_cutoff_marks_peerless_bep51_and_exhausted_attempts() {
+        // Passive BEP 51 sample with zero peers from DHT, cache, and trackers dies on attempt 1.
+        assert!(should_mark_no_peers("bep51", 1, 3, 0));
+        // BEP 51 sample that had peers gets retried until max_attempts.
+        assert!(!should_mark_no_peers("bep51", 1, 3, 4));
+        assert!(!should_mark_no_peers("bep51", 2, 3, 4));
+        assert!(should_mark_no_peers("bep51", 3, 3, 4));
+        // Active announces/uploads get full max_attempts even if peers were temporarily empty.
+        assert!(!should_mark_no_peers("announce", 1, 3, 0));
+        assert!(!should_mark_no_peers("upload", 2, 3, 0));
+        assert!(should_mark_no_peers("announce", 3, 3, 0));
+        // max_attempts = 0 disables dead-marking.
+        assert!(!should_mark_no_peers("bep51", 1, 0, 0));
+        assert!(!should_mark_no_peers("bep51", 10, 0, 5));
     }
 
     #[test]

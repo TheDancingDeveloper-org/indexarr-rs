@@ -115,6 +115,18 @@ async fn upsert_hash(pool: &PgPool, hash: &DiscoveredHash) -> Result<bool, sqlx:
            source = CASE \
              WHEN $2 = 'announce' THEN 'announce' \
              ELSE torrents.source \
+           END, \
+           no_peers = CASE \
+             WHEN $2 = 'announce' AND torrents.resolved_at IS NULL THEN FALSE \
+             ELSE torrents.no_peers \
+           END, \
+           resolve_attempts = CASE \
+             WHEN $2 = 'announce' AND torrents.resolved_at IS NULL AND torrents.no_peers IS TRUE THEN 0 \
+             ELSE torrents.resolve_attempts \
+           END, \
+           retry_after = CASE \
+             WHEN $2 = 'announce' AND torrents.resolved_at IS NULL AND torrents.no_peers IS TRUE THEN NULL \
+             ELSE torrents.retry_after \
            END \
          RETURNING (xmax = 0) AS is_new",
     )

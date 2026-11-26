@@ -394,7 +394,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         cancel.clone(),
                         resolver_peer_id,
                         tracker_discovery,
-                    );
+                    )
+                    .with_max_attempts(state.settings.resolve_max_attempts);
                     handles.push(tokio::spawn(async move {
                         resolver.run().await;
                     }));
