@@ -1,6 +1,7 @@
 use std::net::SocketAddr;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use bencode::{ByteBufOwned, from_bytes};
@@ -104,9 +105,14 @@ impl MetadataResolver {
             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
         }
 
+        let initial_resolved: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM torrents WHERE resolved_at IS NOT NULL")
+                .fetch_one(&self.pool)
+                .await
+                .unwrap_or(0);
+        let resolved_total = Arc::new(AtomicU64::new(initial_resolved.max(0) as u64));
         let mut last_stats = Instant::now();
-        let _resolved_count = 0u64;
-        let _failed_count = 0u64;
+        let mut last_event_prune = Instant::now();
         let semaphore = Arc::new(tokio::sync::Semaphore::new(self.workers));
 
         loop {
@@ -164,6 +170,7 @@ impl MetadataResolver {
                 let timeout = self.timeout_secs;
                 let max_attempts = self.max_attempts;
                 let threshold = self.save_files_threshold;
+                let resolved_total = resolved_total.clone();
                 let cancel = self.cancel.clone();
                 let peer_id = self.peer_id;
                 let tracker_discovery = self.tracker_discovery.clone();
@@ -253,6 +260,7 @@ impl MetadataResolver {
                                 );
                                 return;
                             }
+                            resolved_total.fetch_add(1, Ordering::Relaxed);
                             record_attempt(
                                 &pool,
                                 &job,
@@ -304,20 +312,20 @@ impl MetadataResolver {
 
             // Stats
             if last_stats.elapsed().as_secs() >= 30 {
+                tracing::info!(
+                    total_resolved = resolved_total.load(Ordering::Relaxed),
+                    "resolver stats"
+                );
+                last_stats = Instant::now();
+            }
+            if last_event_prune.elapsed().as_secs() >= 1800 {
                 let _ = sqlx::query(
                     "DELETE FROM resolver_attempt_events \
                      WHERE created_at < NOW() - INTERVAL '7 days'",
                 )
                 .execute(&self.pool)
                 .await;
-                let total: i64 = sqlx::query_scalar(
-                    "SELECT COUNT(*) FROM torrents WHERE resolved_at IS NOT NULL",
-                )
-                .fetch_one(&self.pool)
-                .await
-                .unwrap_or(0);
-                tracing::info!(total_resolved = total, "resolver stats");
-                last_stats = Instant::now();
+                last_event_prune = Instant::now();
             }
 
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
@@ -355,8 +363,8 @@ impl MetadataResolver {
              general AS ( \
                SELECT info_hash FROM torrents \
                WHERE resolved_at IS NULL AND no_peers IS NOT TRUE AND source != 'upload' \
+                 AND (source != 'bep51' OR resolve_attempts > 0) \
                  AND (retry_after IS NULL OR retry_after <= NOW()) \
-                 AND info_hash NOT IN (SELECT info_hash FROM new_bep51) \
                ORDER BY CASE WHEN source = 'announce' THEN 0 ELSE 1 END, \
                         resolve_attempts ASC, observations DESC, discovered_at DESC \
                FOR UPDATE SKIP LOCKED LIMIT $3 \
