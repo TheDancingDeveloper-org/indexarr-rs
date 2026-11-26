@@ -213,7 +213,7 @@ async fn insert_torrent(
         .and_then(|v| v.as_i64())
         .unwrap_or(0) as i32;
     let nfo = record.get("nfo").and_then(|v| v.as_str());
-    let trackers = record.get("trackers");
+    let trackers = normalize_trackers(record.get("trackers"));
     let epoch = meta.get("epoch").and_then(|v| v.as_i64()).unwrap_or(1) as i32;
     let contributor_id = meta.get("contributor_id").and_then(|v| v.as_str());
 
@@ -408,9 +408,13 @@ async fn fill_gaps(
     Ok(())
 }
 
+fn normalize_trackers(value: Option<&serde_json::Value>) -> Option<&serde_json::Value> {
+    value.filter(|v| v.is_array())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::is_placeholder_name;
+    use super::{is_placeholder_name, normalize_trackers};
 
     #[test]
     fn rejects_missing_and_placeholder_names() {
@@ -428,6 +432,20 @@ mod tests {
         ] {
             assert!(is_placeholder_name(name), "{name:?} should be rejected");
         }
+    }
+
+    #[test]
+    fn normalizes_non_array_trackers_to_none() {
+        let null_val = serde_json::Value::Null;
+        let str_val = serde_json::json!("udp://tracker.example:1337/announce");
+        let arr_val = serde_json::json!(["udp://tracker.example:1337/announce"]);
+        let empty_arr = serde_json::json!([]);
+
+        assert!(normalize_trackers(None).is_none());
+        assert!(normalize_trackers(Some(&null_val)).is_none());
+        assert!(normalize_trackers(Some(&str_val)).is_none());
+        assert_eq!(normalize_trackers(Some(&arr_val)), Some(&arr_val));
+        assert_eq!(normalize_trackers(Some(&empty_arr)), Some(&empty_arr));
     }
 
     #[test]

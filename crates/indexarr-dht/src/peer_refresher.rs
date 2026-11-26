@@ -34,8 +34,8 @@ pub async fn run_peer_refresher(
             "SELECT info_hash FROM torrents \
              WHERE resolved_at IS NOT NULL \
              ORDER BY \
-               CASE WHEN trackers IS NULL OR jsonb_array_length(trackers) = 0 THEN 0 ELSE 1 END ASC, \
-               COALESCE(announced_at, '1970-01-01'::timestamptz) ASC \
+               CASE WHEN trackers IS NULL OR jsonb_typeof(trackers) != 'array' OR jsonb_array_length(trackers) = 0 THEN 0 ELSE 1 END ASC, \
+               announced_at ASC NULLS FIRST \
              LIMIT $1",
         )
         .bind(batch_size as i64)

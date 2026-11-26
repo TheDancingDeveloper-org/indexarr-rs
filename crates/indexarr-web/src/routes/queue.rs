@@ -47,14 +47,16 @@ async fn get_queue(
     let limit = params.limit.clamp(1, 100);
     let offset = params.offset.max(0);
 
-    let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM torrents WHERE resolved_at IS NULL")
-        .fetch_one(pool)
-        .await
-        .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let total: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM torrents WHERE resolved_at IS NULL AND no_peers IS NOT TRUE",
+    )
+    .fetch_one(pool)
+    .await
+    .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
     let rows = sqlx::query(
         "SELECT info_hash, source, discovered_at, resolve_attempts, observations \
-         FROM torrents WHERE resolved_at IS NULL \
+         FROM torrents WHERE resolved_at IS NULL AND no_peers IS NOT TRUE \
          ORDER BY discovered_at DESC LIMIT $1 OFFSET $2",
     )
     .bind(limit)

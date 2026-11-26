@@ -44,6 +44,7 @@ pub struct Settings {
     // Resolver
     pub resolve_workers: u32,
     pub resolve_timeout: f64,
+    pub resolve_max_attempts: u32,
     pub save_files_threshold: u32,
 
     // Announcer
@@ -153,6 +154,7 @@ impl Settings {
 
             resolve_workers: env_u32("INDEXARR_RESOLVE_WORKERS", 20),
             resolve_timeout: env_f64("INDEXARR_RESOLVE_TIMEOUT", 15.0),
+            resolve_max_attempts: env_u32("INDEXARR_RESOLVE_MAX_ATTEMPTS", 3),
             save_files_threshold: env_u32("INDEXARR_SAVE_FILES_THRESHOLD", 200),
 
             announcer_enabled: env_bool("INDEXARR_ANNOUNCER_ENABLED", true),
