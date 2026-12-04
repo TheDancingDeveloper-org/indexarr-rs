@@ -126,8 +126,7 @@ async fn run_migrations(pool: &PgPool) -> Result<(), sqlx::Error> {
     }
 
     sqlx::raw_sql(
-        "DROP INDEX IF EXISTS idx_torrents_claim_general; \
-         DROP INDEX IF EXISTS idx_torrents_peer_refresh; \
+        "DROP INDEX IF EXISTS idx_torrents_claim_retry_lane; \
          DROP INDEX IF EXISTS idx_torrents_sync_export; \
          DROP INDEX IF EXISTS idx_torrents_unresolved; \
          DROP INDEX IF EXISTS idx_torrents_unannounced;",
@@ -191,7 +190,7 @@ CREATE INDEX IF NOT EXISTS idx_torrents_private ON torrents (private) WHERE priv
 CREATE INDEX IF NOT EXISTS idx_torrents_no_peers ON torrents (no_peers) WHERE no_peers IS TRUE;
 CREATE INDEX IF NOT EXISTS idx_torrents_claim_new_bep51 ON torrents (observations DESC, discovered_at DESC) WHERE resolved_at IS NULL AND no_peers IS NOT TRUE AND source = 'bep51' AND resolve_attempts = 0;
 CREATE INDEX IF NOT EXISTS idx_torrents_claim_active ON torrents (resolve_attempts ASC, observations DESC, discovered_at DESC) WHERE resolved_at IS NULL AND no_peers IS NOT TRUE;
-CREATE INDEX IF NOT EXISTS idx_torrents_claim_retry_lane ON torrents ((CASE WHEN source = 'announce' THEN 0 ELSE 1 END) ASC, resolve_attempts ASC, observations DESC, discovered_at DESC) WHERE resolved_at IS NULL AND no_peers IS NOT TRUE AND source != 'upload' AND (source != 'bep51' OR resolve_attempts > 0);
+CREATE INDEX IF NOT EXISTS idx_torrents_claim_retry_desc ON torrents ((CASE WHEN source = 'announce' THEN 0 ELSE 1 END) ASC, resolve_attempts DESC, observations DESC, discovered_at DESC) WHERE resolved_at IS NULL AND no_peers IS NOT TRUE AND source != 'upload' AND (source != 'bep51' OR resolve_attempts > 0);
 CREATE INDEX IF NOT EXISTS idx_torrents_announced_at ON torrents (announced_at DESC) WHERE announced_at IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_torrents_announcer_candidates ON torrents (announced_at ASC NULLS FIRST) WHERE name IS NOT NULL AND no_peers IS NOT TRUE;
 CREATE INDEX IF NOT EXISTS idx_torrents_sync_export_ready ON torrents (resolved_at ASC) WHERE resolved_at IS NOT NULL AND seed_count >= 1 AND sync_sequence IS NULL AND name IS NOT NULL;
