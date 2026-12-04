@@ -364,7 +364,7 @@ impl MetadataResolver {
                  AND (source != 'bep51' OR resolve_attempts > 0) \
                  AND (retry_after IS NULL OR retry_after <= NOW()) \
                ORDER BY CASE WHEN source = 'announce' THEN 0 ELSE 1 END, \
-                        resolve_attempts ASC, observations DESC, discovered_at DESC \
+                        resolve_attempts DESC, observations DESC, discovered_at DESC \
                FOR UPDATE SKIP LOCKED LIMIT $3 \
              ), \
              overflow AS ( \
@@ -435,6 +435,7 @@ async fn record_attempt(
     duration: Duration,
     last_error: Option<&str>,
 ) {
+    let sanitized_error = last_error.map(|s| s.replace('\0', ""));
     let _ = sqlx::query(
         "INSERT INTO resolver_attempt_events \
          (info_hash, source, attempt, success, candidate_peers, connect_fail, \
@@ -451,7 +452,7 @@ async fn record_attempt(
     .bind(failures.timeout as i32)
     .bind(failures.other as i32)
     .bind(duration.as_millis() as i64)
-    .bind(last_error)
+    .bind(sanitized_error.as_deref())
     .execute(pool)
     .await;
 }
@@ -500,6 +501,7 @@ async fn record_failed_attempt(
 ) -> (bool, Option<chrono::DateTime<chrono::Utc>>) {
     let mark_dead = should_mark_no_peers(&job.source, job.attempt, max_attempts, candidate_peers);
     let delay_secs = retry_delay_secs(job.attempt);
+    let sanitized_error = last_error.replace('\0', "");
     let retry_at: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
         "WITH updated AS ( \
            UPDATE torrents \
@@ -526,7 +528,7 @@ async fn record_failed_attempt(
     .bind(failures.timeout as i32)
     .bind(failures.other as i32)
     .bind(duration.as_millis() as i64)
-    .bind(last_error)
+    .bind(&sanitized_error)
     .fetch_optional(pool)
     .await
     .ok()
@@ -648,6 +650,11 @@ async fn merge_trackers(
     Ok(())
 }
 
+/// Strip embedded NUL bytes (`0x00`) that PostgreSQL rejects in UTF-8 TEXT columns.
+fn sanitize_pg_text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).replace('\0', "")
+}
+
 /// Parse a bencoded `info` dict into the resolver's `ResolvedMeta` shape.
 fn parse_info_dict(bytes: &[u8]) -> Result<ResolvedMeta, String> {
     let info: TorrentMetaV1Info<ByteBufOwned> =
@@ -656,7 +663,7 @@ fn parse_info_dict(bytes: &[u8]) -> Result<ResolvedMeta, String> {
     let name = info
         .name
         .as_ref()
-        .map(|b| String::from_utf8_lossy(b.as_ref()).into_owned())
+        .map(|b| sanitize_pg_text(b.as_ref()))
         .unwrap_or_default();
 
     let mut files: Vec<FileEntry> = Vec::new();
@@ -668,7 +675,7 @@ fn parse_info_dict(bytes: &[u8]) -> Result<ResolvedMeta, String> {
             let path = f
                 .path
                 .iter()
-                .map(|seg| String::from_utf8_lossy(seg.as_ref()).into_owned())
+                .map(|seg| sanitize_pg_text(seg.as_ref()))
                 .collect::<Vec<_>>()
                 .join("/");
             let size = f.length as i64;
@@ -840,7 +847,9 @@ fn file_extension(path: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{fair_lane_limits, file_extension, retry_delay_secs, should_mark_no_peers};
+    use super::{
+        fair_lane_limits, file_extension, retry_delay_secs, sanitize_pg_text, should_mark_no_peers,
+    };
 
     #[test]
     fn fair_scheduler_reserves_live_and_upload_lanes() {
@@ -852,6 +861,18 @@ mod tests {
         assert_eq!(fair_lane_limits(0), (0, 0, 0));
         assert_eq!(fair_lane_limits(1), (1, 1, 0));
         assert_eq!(fair_lane_limits(2), (1, 1, 0));
+    }
+
+    #[test]
+    fn sanitize_pg_text_strips_embedded_nul_bytes() {
+        assert_eq!(
+            sanitize_pg_text(b"Movie\x00.2026\x00.mkv"),
+            "Movie.2026.mkv"
+        );
+        assert_eq!(
+            sanitize_pg_text("Valid UTF-8 日本語".as_bytes()),
+            "Valid UTF-8 日本語"
+        );
     }
 
     #[test]

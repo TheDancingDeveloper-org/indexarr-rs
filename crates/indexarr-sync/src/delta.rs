@@ -56,19 +56,27 @@ impl DeltaExporter {
 
         // Query unsynced resolved torrents
         let rows = sqlx::query(
-            "SELECT t.info_hash, t.name, t.size, t.source, t.discovered_at, t.resolved_at, \
-             t.seed_count, t.peer_count, t.nfo, t.trackers, t.announced_at, t.epoch, t.contributor_id, \
-             c.content_type, c.title, c.year, c.season, c.episode, c.\"group\", c.language, \
-             c.resolution, c.codec, c.video_source, c.modifier, c.is_3d, c.hdr, \
-             c.audio_codec, c.audio_channels, c.tmdb_id, c.imdb_id, c.platform, \
-             c.has_subtitles, c.is_anime, c.music_format, c.edition, c.bit_depth, \
-             c.network, c.quality_score \
-             FROM torrents t LEFT JOIN torrent_content c ON t.info_hash = c.info_hash \
-             WHERE t.resolved_at IS NOT NULL AND t.seed_count >= 1 AND t.sync_sequence IS NULL \
-             AND t.name IS NOT NULL \
-             AND lower(btrim(t.name)) <> ALL($2) \
-             AND NOT lower(btrim(t.name)) LIKE ANY($3) \
-             ORDER BY t.resolved_at ASC LIMIT $1"
+            "WITH candidates AS MATERIALIZED ( \
+               SELECT t.info_hash, t.name, t.size, t.source, t.discovered_at, t.resolved_at, \
+                      t.seed_count, t.peer_count, t.nfo, t.trackers, t.announced_at, t.epoch, t.contributor_id \
+               FROM torrents t \
+               WHERE t.resolved_at IS NOT NULL AND t.seed_count >= 1 AND t.sync_sequence IS NULL \
+                 AND t.name IS NOT NULL \
+                 AND lower(btrim(t.name)) <> ALL($2) \
+                 AND NOT lower(btrim(t.name)) LIKE ANY($3) \
+               ORDER BY t.resolved_at ASC \
+               LIMIT $1 \
+             ) \
+             SELECT t.info_hash, t.name, t.size, t.source, t.discovered_at, t.resolved_at, \
+                    t.seed_count, t.peer_count, t.nfo, t.trackers, t.announced_at, t.epoch, t.contributor_id, \
+                    c.content_type, c.title, c.year, c.season, c.episode, c.\"group\", c.language, \
+                    c.resolution, c.codec, c.video_source, c.modifier, c.is_3d, c.hdr, \
+                    c.audio_codec, c.audio_channels, c.tmdb_id, c.imdb_id, c.platform, \
+                    c.has_subtitles, c.is_anime, c.music_format, c.edition, c.bit_depth, \
+                    c.network, c.quality_score \
+             FROM candidates t \
+             LEFT JOIN torrent_content c ON t.info_hash = c.info_hash \
+             ORDER BY t.resolved_at ASC"
         )
         .bind(self.max_delta_size as i64)
         .bind(PLACEHOLDER_NAMES)

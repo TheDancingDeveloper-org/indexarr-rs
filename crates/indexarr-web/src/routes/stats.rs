@@ -1,5 +1,4 @@
-use std::sync::{Arc, OnceLock};
-use std::time::Instant;
+use std::sync::Arc;
 
 use axum::Router;
 use axum::extract::{Query, State};
@@ -40,8 +39,6 @@ pub struct ContentTypeCount {
     count: i64,
 }
 
-static STATS_CACHE: OnceLock<tokio::sync::RwLock<Option<(Instant, StatsResponse)>>> =
-    OnceLock::new();
 const STATS_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(10);
 
 #[derive(Debug, Clone, Serialize)]
@@ -64,9 +61,8 @@ pub struct StatsResponse {
 async fn get_stats(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<StatsResponse>, (axum::http::StatusCode, String)> {
-    let cache = STATS_CACHE.get_or_init(|| tokio::sync::RwLock::new(None));
     {
-        let guard = cache.read().await;
+        let guard = state.stats_cache.read().await;
         if let Some((captured_at, cached)) = guard.as_ref()
             && captured_at.elapsed() < STATS_CACHE_TTL
         {
@@ -161,8 +157,8 @@ async fn get_stats(
         by_content_type,
     };
     {
-        let mut guard = cache.write().await;
-        *guard = Some((Instant::now(), resp.clone()));
+        let mut guard = state.stats_cache.write().await;
+        *guard = Some((std::time::Instant::now(), resp.clone()));
     }
     Ok(Json(resp))
 }
