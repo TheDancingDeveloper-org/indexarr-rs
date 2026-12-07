@@ -1,5 +1,5 @@
-use once_cell::sync::Lazy;
 use regex::Regex;
+use std::sync::LazyLock;
 
 fn pat(pattern: &str) -> Regex {
     Regex::new(pattern).unwrap()
@@ -7,7 +7,7 @@ fn pat(pattern: &str) -> Regex {
 
 // --- Resolution ---
 
-pub static RESOLUTION_PATTERNS: Lazy<Vec<(Regex, &'static str)>> = Lazy::new(|| {
+pub static RESOLUTION_PATTERNS: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
     vec![
         (pat(r"(?i)\b4320p\b"), "4320p"),
         (pat(r"(?i)\b2160p\b"), "2160p"),
@@ -27,7 +27,7 @@ pub static RESOLUTION_PATTERNS: Lazy<Vec<(Regex, &'static str)>> = Lazy::new(|| 
 
 // --- Codec ---
 
-pub static CODEC_PATTERNS: Lazy<Vec<(Regex, &'static str)>> = Lazy::new(|| {
+pub static CODEC_PATTERNS: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
     vec![
         (pat(r"(?i)\b(?:H[. ]?265|x265|HEVC)\b"), "H.265"),
         (pat(r"(?i)\b(?:H[. ]?264|x264|AVC)\b"), "H.264"),
@@ -42,7 +42,7 @@ pub static CODEC_PATTERNS: Lazy<Vec<(Regex, &'static str)>> = Lazy::new(|| {
 
 // --- Source ---
 
-pub static SOURCE_PATTERNS: Lazy<Vec<(Regex, &'static str)>> = Lazy::new(|| {
+pub static SOURCE_PATTERNS: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
     vec![
         (pat(r"(?i)\b(?:BluRay|BDRip|BRRip|BD)\b"), "BluRay"),
         (pat(r"(?i)\b(?:WEB[- ]?DL|WEBDL)\b"), "WEB-DL"),
@@ -62,7 +62,7 @@ pub static SOURCE_PATTERNS: Lazy<Vec<(Regex, &'static str)>> = Lazy::new(|| {
 
 // --- Modifier ---
 
-pub static MODIFIER_PATTERNS: Lazy<Vec<(Regex, &'static str)>> = Lazy::new(|| {
+pub static MODIFIER_PATTERNS: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
     vec![
         (pat(r"(?i)\bREMUX\b"), "REMUX"),
         (pat(r"(?i)\bPROPER\b"), "PROPER"),
@@ -77,7 +77,7 @@ pub static MODIFIER_PATTERNS: Lazy<Vec<(Regex, &'static str)>> = Lazy::new(|| {
 
 // --- HDR (multi-value — order matters for priority) ---
 
-pub static HDR_PATTERNS: Lazy<Vec<(Regex, &'static str)>> = Lazy::new(|| {
+pub static HDR_PATTERNS: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
     vec![
         (pat(r"(?i)\b(?:Dolby[. ]?Vision|DoVi|DV)\b"), "DV"),
         (pat(r"(?i)\bHDR10\+\b"), "HDR10+"),
@@ -90,7 +90,7 @@ pub static HDR_PATTERNS: Lazy<Vec<(Regex, &'static str)>> = Lazy::new(|| {
 
 // --- Audio Codec (multi-value — order matters) ---
 
-pub static AUDIO_CODEC_PATTERNS: Lazy<Vec<(Regex, &'static str)>> = Lazy::new(|| {
+pub static AUDIO_CODEC_PATTERNS: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
     vec![
         (pat(r"(?i)\bDTS[- ]?HD[. ]?MA\b"), "DTS-HD MA"),
         (pat(r"(?i)\bDTS[- ]?X\b"), "DTS:X"),
@@ -122,7 +122,7 @@ pub static AUDIO_CODEC_PATTERNS: Lazy<Vec<(Regex, &'static str)>> = Lazy::new(||
 
 // --- Audio Channels ---
 
-pub static AUDIO_CHANNEL_PATTERNS: Lazy<Vec<(Regex, &'static str)>> = Lazy::new(|| {
+pub static AUDIO_CHANNEL_PATTERNS: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
     vec![
         (pat(r"(?i)\b7[. ]1\b"), "7.1"),
         (pat(r"(?i)\b5[. ]1\b"), "5.1"),
@@ -133,7 +133,7 @@ pub static AUDIO_CHANNEL_PATTERNS: Lazy<Vec<(Regex, &'static str)>> = Lazy::new(
 
 // --- Language ---
 
-pub static LANGUAGE_PATTERNS: Lazy<Vec<(Regex, &'static str)>> = Lazy::new(|| {
+pub static LANGUAGE_PATTERNS: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
     vec![
         (pat(r"(?i)\b(?:English|ENG)\b"), "English"),
         (pat(r"(?i)\b(?:French|Fran[çc]ais|FRE|FRA)\b"), "French"),
@@ -183,7 +183,7 @@ pub static LANGUAGE_PATTERNS: Lazy<Vec<(Regex, &'static str)>> = Lazy::new(|| {
 
 // --- Network / Streaming Service ---
 
-pub static NETWORK_PATTERNS: Lazy<Vec<(Regex, &'static str)>> = Lazy::new(|| {
+pub static NETWORK_PATTERNS: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
     vec![
         (pat(r"(?i)\bAMZN\b"), "AMZN"),
         (pat(r"(?i)\bATVP\b"), "ATVP"),
