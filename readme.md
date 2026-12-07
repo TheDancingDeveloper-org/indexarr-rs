@@ -207,7 +207,7 @@ starts; no separate migration command is required.
   Windows install, put the machine behind a VPN and edit `INDEXARR_WORKERS` in the
   `.env` beside `indexarr.exe`, then restart the `Indexarr` service.
 - CI workflows live under [`.github/workflows/`](.github/workflows/).
-- Version-specific changes are documented in [`RELEASE_NOTES_v0.3.2.md`](RELEASE_NOTES_v0.3.2.md) and the earlier release notes.
+- Version-specific changes are documented in [`RELEASE_NOTES_v0.3.3.md`](RELEASE_NOTES_v0.3.3.md) and the earlier release notes.
 
 For architecture and synchronization details, see [`CLAUDE.md`](CLAUDE.md),
 [`SYNC_NETWORKING.md`](SYNC_NETWORKING.md), and [`bep-uplift.md`](bep-uplift.md).
