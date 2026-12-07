@@ -19,7 +19,7 @@ pub struct TorznabParams {
     #[serde(default)]
     q: String,
     #[serde(default)]
-    #[allow(dead_code)]
+    #[expect(dead_code, reason = "deserialized from torznab query string")]
     cat: String,
     #[serde(default)]
     season: String,

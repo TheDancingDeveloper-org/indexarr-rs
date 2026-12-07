@@ -7,7 +7,7 @@ use serde::Serialize;
 
 use crate::state::AppState;
 
-#[allow(dead_code)]
+#[expect(dead_code, reason = "serialized response DTO for category listing")]
 #[derive(Debug, Serialize)]
 struct CategoryItem {
     id: i32,
