@@ -62,7 +62,7 @@ docker build -t indexarr:local .
 
 ### Prerequisites
 
-- Rust 1.97 or newer (the repository pins the toolchain in `rust-toolchain.toml`)
+- Rust 1.100 or newer (the repository pins the toolchain in `rust-toolchain.toml`)
 - PostgreSQL 17
 - Node.js 22 and npm for the Vue frontend
 

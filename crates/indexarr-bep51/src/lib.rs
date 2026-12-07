@@ -249,5 +249,9 @@ pub fn decode_response(
 
 /// Iterator yielding each 20-byte sample from the concatenated `samples` blob.
 pub fn iter_samples(samples: &[u8]) -> impl Iterator<Item = &[u8]> + '_ {
-    samples.chunks_exact(SAMPLE_LEN)
+    samples
+        .as_chunks::<SAMPLE_LEN>()
+        .0
+        .iter()
+        .map(<[u8; SAMPLE_LEN]>::as_slice)
 }
