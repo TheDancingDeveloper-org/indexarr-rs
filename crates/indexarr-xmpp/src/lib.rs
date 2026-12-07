@@ -84,7 +84,7 @@ impl XmppChannel {
         }
 
         let mut backoff = Duration::from_secs(5);
-        let max_backoff = Duration::from_secs(300);
+        let max_backoff = Duration::from_mins(5);
 
         loop {
             if cancel.is_cancelled() {
