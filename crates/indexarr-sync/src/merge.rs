@@ -19,9 +19,9 @@ pub struct MergeStats {
 
 const MAX_FILES_PER_TORRENT: usize = 5000;
 const MAX_TAGS_PER_TORRENT: usize = 100;
-#[allow(dead_code)]
+#[expect(dead_code, reason = "reserved sync cap for comment payloads")]
 const MAX_COMMENTS_PER_TORRENT: usize = 500;
-#[allow(dead_code)]
+#[expect(dead_code, reason = "reserved sync cap for vote payloads")]
 const MAX_VOTES_PER_TORRENT: usize = 5000;
 
 /// Lowercased names that say nothing about the torrent. The empty string

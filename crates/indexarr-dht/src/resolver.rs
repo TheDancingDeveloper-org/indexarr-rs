@@ -57,7 +57,10 @@ type FetchSuccess = (
 );
 
 impl MetadataResolver {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "constructor wires all resolver runtime dependencies"
+    )]
     pub fn new(
         pool: PgPool,
         shared: Arc<DhtSharedState>,

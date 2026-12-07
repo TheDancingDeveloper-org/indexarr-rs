@@ -127,7 +127,6 @@ impl TrackerDiscovery {
 
     /// Replace the default tracker list. Pass an empty iterator to disable
     /// tracker discovery (the resolver falls back to DHT-only).
-    #[allow(dead_code)]
     pub fn with_trackers<I, S>(&mut self, trackers: I)
     where
         I: IntoIterator<Item = S>,
