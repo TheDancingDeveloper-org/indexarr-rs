@@ -58,6 +58,9 @@ use tokio::{
 /// Default per-peer timeout for the entire metadata fetch.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Default timeout for establishing the initial TCP connection to a peer.
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_millis(2500);
+
 /// Maximum metadata size we'll accept from a peer. 8 MiB ≈ ~250k file
 /// torrents — well past any realistic value, guards against DoS.
 pub const MAX_METADATA_SIZE: u32 = 8 * 1024 * 1024;
@@ -105,6 +108,7 @@ pub enum ResolverError {
 /// Configuration for a single fetch attempt.
 #[derive(Debug, Clone, Copy)]
 pub struct FetchConfig {
+    pub connect_timeout: Duration,
     pub timeout: Duration,
     pub max_metadata_size: u32,
 }
@@ -112,6 +116,7 @@ pub struct FetchConfig {
 impl Default for FetchConfig {
     fn default() -> Self {
         Self {
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             timeout: DEFAULT_TIMEOUT,
             max_metadata_size: MAX_METADATA_SIZE,
         }
@@ -155,6 +160,20 @@ impl PeerFailureSummary {
             ResolverError::Timeout(_) => self.timeout += 1,
             _ => self.other += 1,
         }
+    }
+
+    /// Accumulate counts from another failure summary into `self`.
+    pub fn merge(&mut self, other: Self) {
+        self.total = self.total.saturating_add(other.total);
+        self.connect = self.connect.saturating_add(other.connect);
+        self.no_bep10 = self.no_bep10.saturating_add(other.no_bep10);
+        self.timeout = self.timeout.saturating_add(other.timeout);
+        self.other = self.other.saturating_add(other.other);
+    }
+
+    /// Returns true when at least one attempted peer completed a TCP connection.
+    pub fn any_tcp_connected(&self) -> bool {
+        self.connect < self.total
     }
 }
 
@@ -294,7 +313,8 @@ pub async fn fetch_from_peer(
     peer_id: Id20,
     config: FetchConfig,
 ) -> Result<FetchedMetadata, ResolverError> {
-    let task = fetch_inner(info_hash, peer_addr, peer_id);
+    let connect_timeout = config.connect_timeout.min(config.timeout);
+    let task = fetch_inner(info_hash, peer_addr, peer_id, connect_timeout);
     match tokio::time::timeout(config.timeout, task).await {
         Ok(result) => {
             let mut metadata = result?;
@@ -331,11 +351,20 @@ async fn fetch_inner(
     info_hash: Id20,
     peer_addr: SocketAddr,
     peer_id: Id20,
+    connect_timeout: Duration,
 ) -> Result<FetchedMetadata, ResolverError> {
     let t0 = std::time::Instant::now();
-    let mut stream = TcpStream::connect(peer_addr)
-        .await
-        .map_err(ResolverError::Connect)?;
+    let mut stream =
+        match tokio::time::timeout(connect_timeout, TcpStream::connect(peer_addr)).await {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(e)) => return Err(ResolverError::Connect(e)),
+            Err(_) => {
+                return Err(ResolverError::Connect(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("tcp connect timed out after {connect_timeout:?}"),
+                )));
+            }
+        };
     tracing::debug!(?peer_addr, ms = t0.elapsed().as_millis(), "TCP connected");
 
     // ─── BitTorrent handshake (BEP 3) ────────────────────────────────────
@@ -631,5 +660,27 @@ mod failure_summary_tests {
                 other: 1,
             }
         );
+    }
+
+    #[test]
+    fn failure_summary_merge_and_tcp_reachability_work() {
+        let mut combined = PeerFailureSummary {
+            total: 3,
+            connect: 3,
+            ..Default::default()
+        };
+        assert!(!combined.any_tcp_connected());
+        assert!(!PeerFailureSummary::default().any_tcp_connected());
+
+        combined.merge(PeerFailureSummary {
+            total: 2,
+            connect: 1,
+            timeout: 1,
+            ..Default::default()
+        });
+        assert_eq!(combined.total, 5);
+        assert_eq!(combined.connect, 4);
+        assert_eq!(combined.timeout, 1);
+        assert!(combined.any_tcp_connected());
     }
 }

@@ -46,6 +46,15 @@ const NEW_BEP51_NUMERATOR: usize = 1;
 const NEW_BEP51_DENOMINATOR: usize = 2;
 const PRIORITY_UPLOAD_NUMERATOR: usize = 1;
 const PRIORITY_UPLOAD_DENOMINATOR: usize = 4;
+const TRACKER_DISCOVERY_TIMEOUT: Duration = Duration::from_millis(1500);
+const MAX_CLAIM_BATCH: usize = 128;
+
+type FetchSuccess = (
+    ResolvedMeta,
+    Vec<SocketAddr>,
+    Vec<String>,
+    PeerFailureSummary,
+);
 
 impl MetadataResolver {
     #[allow(clippy::too_many_arguments)]
@@ -121,7 +130,8 @@ impl MetadataResolver {
             }
 
             // Get unresolved hashes to work on
-            let batch = self.claim_unresolved_batch(self.workers * 2).await;
+            let claim_limit = (self.workers * 2).clamp(1, MAX_CLAIM_BATCH);
+            let batch = self.claim_unresolved_batch(claim_limit).await;
 
             if batch.is_empty() {
                 tokio::time::sleep(std::time::Duration::from_secs(10)).await;
@@ -132,18 +142,31 @@ impl MetadataResolver {
             let hash_strings: Vec<String> = batch.iter().map(|job| job.info_hash.clone()).collect();
             let discovered = self.engine.discover_peers(&hash_strings).await;
 
-            // Also check cached peers
+            // Merge cached peers (including ut_pex hits) with DHT results.
             for hash in &hash_strings {
-                if !discovered.contains_key(hash) {
-                    let cached = self.shared.get_peers(hash);
-                    if !cached.is_empty() {
-                        let addrs: Vec<SocketAddr> = cached
-                            .iter()
-                            .filter_map(|(ip, port)| format!("{ip}:{port}").parse().ok())
-                            .collect();
-                        if !addrs.is_empty() {
-                            discovered.insert(hash.clone(), addrs);
+                let cached = self.shared.get_peers(hash);
+                if cached.is_empty() {
+                    continue;
+                }
+                let cached_addrs: Vec<SocketAddr> = cached
+                    .iter()
+                    .filter_map(|(ip, port)| format!("{ip}:{port}").parse().ok())
+                    .collect();
+                if cached_addrs.is_empty() {
+                    continue;
+                }
+                match discovered.get_mut(hash) {
+                    Some(mut existing) => {
+                        let mut seen: std::collections::HashSet<SocketAddr> =
+                            existing.iter().copied().collect();
+                        for addr in cached_addrs {
+                            if seen.insert(addr) {
+                                existing.push(addr);
+                            }
                         }
+                    }
+                    None => {
+                        discovered.insert(hash.clone(), cached_addrs);
                     }
                 }
             }
@@ -184,35 +207,19 @@ impl MetadataResolver {
 
                     let started = Instant::now();
 
-                    // Augment the DHT/cache-discovered peer set with addresses
-                    // harvested from announces against popular public trackers.
-                    // Run in parallel with the (already-completed) DHT discovery
-                    // — bounded to 5s so a slow tracker doesn't stall the fetch.
-                    let mut peers = peers;
-                    if let Ok(id20) = Id20::from_str(&hash) {
-                        let tracker_peers = tracker_discovery
-                            .discover_peers(id20, std::time::Duration::from_secs(5))
-                            .await;
-                        if !tracker_peers.is_empty() {
-                            tracing::debug!(
-                                hash = %hash,
-                                dht = peers.len(),
-                                trackers = tracker_peers.len(),
-                                "tracker announce complete"
-                            );
-                            // Dedupe via HashSet, then collect.
-                            let mut seen: std::collections::HashSet<SocketAddr> =
-                                peers.iter().copied().collect();
-                            for addr in tracker_peers {
-                                if seen.insert(addr) {
-                                    peers.push(addr);
-                                }
-                            }
-                        }
-                    }
-
-                    match fetch_metadata(&hash, &peers, timeout, peer_id).await {
-                        Ok((meta, harvested_peers, harvested_trackers, prior_failures)) => {
+                    match resolve_with_tracker_fallback(
+                        &hash,
+                        &peers,
+                        timeout,
+                        peer_id,
+                        &tracker_discovery,
+                    )
+                    .await
+                    {
+                        Ok((
+                            (meta, harvested_peers, harvested_trackers, prior_failures),
+                            peer_count,
+                        )) => {
                             // Free peers from the winning peer's ut_pex messages —
                             // fold them into shared.peer_cache for the next batch.
                             let cached = if !harvested_peers.is_empty() {
@@ -224,7 +231,7 @@ impl MetadataResolver {
                                 hash = %hash,
                                 source = %job.source,
                                 attempt = job.attempt,
-                                peers = peers.len(),
+                                peers = peer_count,
                                 size = meta.size,
                                 files = meta.files.len(),
                                 pex = harvested_peers.len(),
@@ -239,7 +246,7 @@ impl MetadataResolver {
                                 record_attempt(
                                     &pool,
                                     &job,
-                                    peers.len(),
+                                    peer_count,
                                     false,
                                     PeerFailureSummary {
                                         total: 1,
@@ -264,7 +271,7 @@ impl MetadataResolver {
                             record_attempt(
                                 &pool,
                                 &job,
-                                peers.len(),
+                                peer_count,
                                 true,
                                 prior_failures,
                                 started.elapsed(),
@@ -277,12 +284,12 @@ impl MetadataResolver {
                                     .map_err(|e| tracing::warn!(hash = %hash, error = %e, "failed to merge lt_tex trackers"));
                             }
                         }
-                        Err(e) => {
+                        Err((e, peer_count)) => {
                             let err_msg = e.last.to_string();
                             let (marked_dead, retry_at) = record_failed_attempt(
                                 &pool,
                                 &job,
-                                peers.len(),
+                                peer_count,
                                 max_attempts,
                                 e.summary,
                                 started.elapsed(),
@@ -293,7 +300,7 @@ impl MetadataResolver {
                                 hash = %hash,
                                 source = %job.source,
                                 attempt = job.attempt,
-                                peers = peers.len(),
+                                peers = peer_count,
                                 connect_fail = e.summary.connect,
                                 no_bep10 = e.summary.no_bep10,
                                 timeout_fail = e.summary.timeout,
@@ -325,8 +332,6 @@ impl MetadataResolver {
                 .await;
                 last_event_prune = Instant::now();
             }
-
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         }
 
         tracing::info!("metadata resolver stopped");
@@ -480,6 +485,7 @@ fn should_mark_no_peers(
     attempt: i32,
     max_attempts: u32,
     candidate_peers: usize,
+    failures: PeerFailureSummary,
 ) -> bool {
     if max_attempts == 0 {
         return false;
@@ -487,7 +493,15 @@ fn should_mark_no_peers(
     if attempt >= max_attempts as i32 {
         return true;
     }
-    candidate_peers == 0 && source == "bep51"
+    if source == "bep51" {
+        if candidate_peers == 0 {
+            return true;
+        }
+        if attempt >= 2 && !failures.any_tcp_connected() {
+            return true;
+        }
+    }
+    false
 }
 
 async fn record_failed_attempt(
@@ -499,7 +513,13 @@ async fn record_failed_attempt(
     duration: Duration,
     last_error: &str,
 ) -> (bool, Option<chrono::DateTime<chrono::Utc>>) {
-    let mark_dead = should_mark_no_peers(&job.source, job.attempt, max_attempts, candidate_peers);
+    let mark_dead = should_mark_no_peers(
+        &job.source,
+        job.attempt,
+        max_attempts,
+        candidate_peers,
+        failures,
+    );
     let delay_secs = retry_delay_secs(job.attempt);
     let sanitized_error = last_error.replace('\0', "");
     let retry_at: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
@@ -561,6 +581,61 @@ struct FileEntry {
     size: i64,
 }
 
+async fn resolve_with_tracker_fallback(
+    hash: &str,
+    initial_peers: &[SocketAddr],
+    timeout_secs: u64,
+    peer_id: Id20,
+    tracker_discovery: &SharedTrackerDiscovery,
+) -> Result<(FetchSuccess, usize), (FetchPeersError, usize)> {
+    if !initial_peers.is_empty() {
+        match fetch_metadata(hash, initial_peers, timeout_secs, peer_id).await {
+            Ok(ok) => Ok((ok, initial_peers.len())),
+            Err(initial_err) => {
+                let Ok(id20) = Id20::from_str(hash) else {
+                    return Err((initial_err, initial_peers.len()));
+                };
+                let tracker_peers = tracker_discovery
+                    .discover_peers(id20, TRACKER_DISCOVERY_TIMEOUT)
+                    .await;
+                let seen: std::collections::HashSet<SocketAddr> =
+                    initial_peers.iter().copied().collect();
+                let extra_peers: Vec<SocketAddr> = tracker_peers
+                    .into_iter()
+                    .filter(|addr| !seen.contains(addr))
+                    .collect();
+                if extra_peers.is_empty() {
+                    return Err((initial_err, initial_peers.len()));
+                }
+                let total_peers = initial_peers.len() + extra_peers.len();
+                match fetch_metadata(hash, &extra_peers, timeout_secs, peer_id).await {
+                    Ok((meta, hp, ht, mut prior)) => {
+                        prior.merge(initial_err.summary);
+                        Ok(((meta, hp, ht, prior), total_peers))
+                    }
+                    Err(mut tracker_err) => {
+                        tracker_err.summary.merge(initial_err.summary);
+                        Err((tracker_err, total_peers))
+                    }
+                }
+            }
+        }
+    } else {
+        let tracker_peers = if let Ok(id20) = Id20::from_str(hash) {
+            tracker_discovery
+                .discover_peers(id20, TRACKER_DISCOVERY_TIMEOUT)
+                .await
+        } else {
+            Vec::new()
+        };
+        let total_peers = tracker_peers.len();
+        fetch_metadata(hash, &tracker_peers, timeout_secs, peer_id)
+            .await
+            .map(|ok| (ok, total_peers))
+            .map_err(|err| (err, total_peers))
+    }
+}
+
 /// Fetch metadata for an info_hash from a list of candidate peers via BEP 9.
 ///
 /// Returns `(meta, harvested_peers, harvested_trackers)`.
@@ -591,8 +666,10 @@ async fn fetch_metadata(
             format!("invalid info_hash: {e}"),
         )
     })?;
+    let timeout = Duration::from_secs(timeout_secs.max(1));
     let cfg = FetchConfig {
-        timeout: Duration::from_secs(timeout_secs.max(1)),
+        connect_timeout: indexarr_resolver_v2::DEFAULT_CONNECT_TIMEOUT.min(timeout),
+        timeout,
         max_metadata_size: MAX_METADATA_SIZE,
     };
 
@@ -877,19 +954,85 @@ mod tests {
 
     #[test]
     fn dead_torrent_cutoff_marks_peerless_bep51_and_exhausted_attempts() {
+        use indexarr_resolver_v2::PeerFailureSummary;
+
+        let unreachable = PeerFailureSummary {
+            total: 4,
+            connect: 4,
+            ..Default::default()
+        };
+        let timed_out_after_connect = PeerFailureSummary {
+            total: 4,
+            connect: 2,
+            timeout: 2,
+            ..Default::default()
+        };
+
         // Passive BEP 51 sample with zero peers from DHT, cache, and trackers dies on attempt 1.
-        assert!(should_mark_no_peers("bep51", 1, 3, 0));
-        // BEP 51 sample that had peers gets retried until max_attempts.
-        assert!(!should_mark_no_peers("bep51", 1, 3, 4));
-        assert!(!should_mark_no_peers("bep51", 2, 3, 4));
-        assert!(should_mark_no_peers("bep51", 3, 3, 4));
-        // Active announces/uploads get full max_attempts even if peers were temporarily empty.
-        assert!(!should_mark_no_peers("announce", 1, 3, 0));
-        assert!(!should_mark_no_peers("upload", 2, 3, 0));
-        assert!(should_mark_no_peers("announce", 3, 3, 0));
+        assert!(should_mark_no_peers(
+            "bep51",
+            1,
+            3,
+            0,
+            PeerFailureSummary::default()
+        ));
+        // Passive BEP 51 sample with only TCP-unreachable peers retries once, then retires on attempt 2.
+        assert!(!should_mark_no_peers("bep51", 1, 3, 4, unreachable));
+        assert!(should_mark_no_peers("bep51", 2, 3, 4, unreachable));
+        // Passive BEP 51 sample where a peer accepted TCP gets through max_attempts.
+        assert!(!should_mark_no_peers(
+            "bep51",
+            1,
+            3,
+            4,
+            timed_out_after_connect
+        ));
+        assert!(!should_mark_no_peers(
+            "bep51",
+            2,
+            3,
+            4,
+            timed_out_after_connect
+        ));
+        assert!(should_mark_no_peers(
+            "bep51",
+            3,
+            3,
+            4,
+            timed_out_after_connect
+        ));
+        // Active announces/uploads get full max_attempts even if peers were empty or unreachable.
+        assert!(!should_mark_no_peers(
+            "announce",
+            1,
+            3,
+            0,
+            PeerFailureSummary::default()
+        ));
+        assert!(!should_mark_no_peers("announce", 2, 3, 4, unreachable));
+        assert!(!should_mark_no_peers(
+            "upload",
+            2,
+            3,
+            0,
+            PeerFailureSummary::default()
+        ));
+        assert!(should_mark_no_peers(
+            "announce",
+            3,
+            3,
+            0,
+            PeerFailureSummary::default()
+        ));
         // max_attempts = 0 disables dead-marking.
-        assert!(!should_mark_no_peers("bep51", 1, 0, 0));
-        assert!(!should_mark_no_peers("bep51", 10, 0, 5));
+        assert!(!should_mark_no_peers(
+            "bep51",
+            1,
+            0,
+            0,
+            PeerFailureSummary::default()
+        ));
+        assert!(!should_mark_no_peers("bep51", 10, 0, 5, unreachable));
     }
 
     #[test]
