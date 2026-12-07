@@ -52,8 +52,8 @@ jobs:
       - name: Install cross-compile & packaging tools
         shell: bash
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          apt-get update
+          apt-get install -y --no-install-recommends \
             gcc-aarch64-linux-gnu g++-aarch64-linux-gnu libc6-dev-arm64-cross \
             clang llvm lld cmake nasm nsis curl unzip
           if ! command -v cargo-xwin >/dev/null 2>&1; then
