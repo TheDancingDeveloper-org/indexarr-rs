@@ -369,11 +369,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     let resolver_peer_id = indexarr_dht::random_peer_id();
                     // UDP bind failure here is unrecoverable — we'd be running
                     // without any tracker discovery, so just fail loudly at startup.
+                    let tracker_announce_port = if state.settings.dht_announce_port != 0 {
+                        state.settings.dht_announce_port
+                    } else {
+                        state.settings.dht_base_port
+                    };
                     let tracker_discovery = std::sync::Arc::new(
                         indexarr_dht::tracker_announce::TrackerDiscovery::new(
                             cancel.clone(),
                             resolver_peer_id,
-                            state.settings.dht_base_port,
+                            tracker_announce_port,
                         )
                         .await
                         .expect(
