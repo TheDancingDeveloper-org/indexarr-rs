@@ -17,13 +17,13 @@ variables:
 
 steps:
   - name: fmt
-    image: rust:1.97-bookworm
+    image: rust:1.100.1-bookworm
     commands:
       - rustup component add rustfmt
       - cargo fmt --all -- --check
 
   - name: check
-    image: rust:1.97-bookworm
+    image: rust:1.100.1-bookworm
     environment:
       GIT_AUTH_TOKEN:
         from_secret: git_auth_token
@@ -33,7 +33,7 @@ steps:
     depends_on: [fmt]
 
   - name: test
-    image: rust:1.97-bookworm
+    image: rust:1.100.1-bookworm
     environment:
       GIT_AUTH_TOKEN:
         from_secret: git_auth_token
@@ -44,7 +44,7 @@ steps:
     depends_on: [check]
 
   - name: clippy
-    image: rust:1.97-bookworm
+    image: rust:1.100.1-bookworm
     environment:
       GIT_AUTH_TOKEN:
         from_secret: git_auth_token
@@ -64,7 +64,7 @@ steps:
     depends_on: [clippy]
 
   - name: build-linux
-    image: rust:1.97-bookworm
+    image: rust:1.100.1-bookworm
     environment:
       GIT_AUTH_TOKEN:
         from_secret: git_auth_token
@@ -79,7 +79,7 @@ steps:
     depends_on: [build-ui]
 
   - name: build-linux-arm64
-    image: rust:1.97-bookworm
+    image: rust:1.100.1-bookworm
     environment:
       GIT_AUTH_TOKEN:
         from_secret: git_auth_token
@@ -96,7 +96,7 @@ steps:
     depends_on: [build-linux]
 
   - name: build-windows
-    image: rust:1.97-bookworm
+    image: rust:1.100.1-bookworm
     environment:
       GIT_AUTH_TOKEN:
         from_secret: git_auth_token

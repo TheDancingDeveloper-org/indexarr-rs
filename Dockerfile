@@ -15,7 +15,7 @@ RUN npm run build
 # =============================================================================
 # Always build on the host platform to avoid QEMU for Rust compilation.
 # Cross-compilation to arm64 is done via the aarch64-linux-gnu toolchain.
-FROM --platform=$BUILDPLATFORM rust:1.97-bookworm AS rust-builder
+FROM --platform=$BUILDPLATFORM rust:1.100.1-bookworm AS rust-builder
 
 # Set by Docker buildx: amd64 or arm64
 ARG TARGETARCH
