@@ -22,4 +22,4 @@ thiserror.workspace = true
 futures = "0.3"
 url.workspace = true
 
-tokio-xmpp = { version = "4", default-features = false, features = ["starttls-rust"] }
+tokio-xmpp = { version = "6", default-features = false, features = ["starttls", "insecure-tcp", "aws_lc_rs", "webpki-roots"] }

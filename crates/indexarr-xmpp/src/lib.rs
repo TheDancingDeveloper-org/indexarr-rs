@@ -17,7 +17,6 @@
 //! password deterministically from the contributor id). Accounts that
 //! already exist are reused.
 
-mod plaintext;
 mod register;
 
 use std::collections::HashSet;
@@ -34,16 +33,15 @@ use indexarr_core::config::Settings;
 use indexarr_identity::ContributorIdentity;
 use indexarr_sync::discovery::PeerTable;
 
-use tokio_xmpp::AsyncClient as XmppClient;
-use tokio_xmpp::AsyncConfig;
+use tokio_xmpp::Client as XmppClient;
 use tokio_xmpp::Event as XmppEvent;
-use tokio_xmpp::minidom;
+use tokio_xmpp::Stanza;
+use tokio_xmpp::connect::DnsConfig;
 use tokio_xmpp::parsers::jid::{BareJid, Jid};
 use tokio_xmpp::parsers::muc::Muc;
 use tokio_xmpp::parsers::presence::{Presence, Type as PresenceType};
+use tokio_xmpp::xmlstream::Timeouts;
 use url::Url;
-
-use crate::plaintext::PlaintextConnector;
 
 pub struct XmppChannel {
     settings: Settings,
@@ -138,8 +136,7 @@ impl XmppChannel {
         // `<starttls>` in stream features, and our self-hosted Prosody
         // serves c2s without TLS.
         if self.settings.xmpp_server.is_empty() {
-            let mut client = XmppClient::new(jid, password);
-            client.set_reconnect(true);
+            let client = XmppClient::new(jid, password);
             return self.drive(cancel, client, room, nick).await;
         }
 
@@ -147,31 +144,21 @@ impl XmppChannel {
             Some((h, p)) => (h.to_string(), p.parse::<u16>().unwrap_or(5222)),
             None => (self.settings.xmpp_server.clone(), 5222),
         };
-        let connector = PlaintextConnector { host: h, port: p };
-
-        let mut client = XmppClient::<PlaintextConnector>::new_with_config(AsyncConfig {
-            jid: jid.into(),
-            password,
-            server: connector,
-        });
-        client.set_reconnect(true);
+        let client =
+            XmppClient::new_plaintext(jid, password, DnsConfig::no_srv(&h, p), Timeouts::default());
 
         self.drive(cancel, client, room, nick).await
     }
 
     /// Pump events from a connected client, joining the MUC on `Online`
-    /// and routing presence stanzas to `handle_presence`. Generic over
-    /// the underlying server connector (STARTTLS or plaintext).
-    async fn drive<C>(
+    /// and routing presence stanzas to `handle_presence`.
+    async fn drive(
         &self,
         cancel: CancellationToken,
-        mut client: XmppClient<C>,
+        mut client: XmppClient,
         room: BareJid,
         nick: String,
-    ) -> Result<(), String>
-    where
-        C: tokio_xmpp::connect::ServerConnector,
-    {
+    ) -> Result<(), String> {
         let mut seen: HashSet<String> = HashSet::new();
 
         loop {
@@ -194,8 +181,7 @@ impl XmppChannel {
                             };
                             let mut presence = Presence::new(PresenceType::None).with_to(to);
                             presence.add_payload(Muc::new());
-                            let stanza: minidom::Element = presence.into();
-                            if let Err(e) = client.send_stanza(stanza).await {
+                            if let Err(e) = client.send_stanza(presence.into()).await {
                                 return Err(format!("muc join send_stanza: {e}"));
                             }
                         }
@@ -205,13 +191,12 @@ impl XmppChannel {
                             // failures aren't silent.
                             tracing::warn!(error = %err, "xmpp: disconnected");
                         }
-                        XmppEvent::Stanza(element) => {
-                            if element.name() == "presence"
-                                && let Err(e) = self.handle_presence(&element, &room, &nick, &mut seen).await
-                            {
+                        XmppEvent::Stanza(Stanza::Presence(presence)) => {
+                            if let Err(e) = self.handle_presence(presence, &room, &nick, &mut seen).await {
                                 tracing::debug!(error = %e, "xmpp: presence handle error");
                             }
                         }
+                        XmppEvent::Stanza(_) => {}
                     }
                 }
             }
@@ -223,19 +208,11 @@ impl XmppChannel {
     /// validate the advertised HTTP URL and insert into PeerTable.
     async fn handle_presence(
         &self,
-        element: &minidom::Element,
+        presence: Presence,
         room: &BareJid,
         our_nick: &str,
         seen: &mut HashSet<String>,
     ) -> Result<(), String> {
-        // Try the strongly-typed parse first for correctness (ignores
-        // failures — e.g. type="error" is still a valid XML presence
-        // but may have unexpected payloads).
-        let presence = match Presence::try_from(element.clone()) {
-            Ok(p) => p,
-            Err(_) => return Ok(()),
-        };
-
         // Ignore our own self-presence and "unavailable" notifications.
         if !matches!(presence.type_, PresenceType::None) {
             return Ok(());
