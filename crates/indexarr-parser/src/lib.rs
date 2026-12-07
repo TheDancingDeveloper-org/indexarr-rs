@@ -1,8 +1,8 @@
 pub mod maps;
 
-use once_cell::sync::Lazy;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use std::sync::LazyLock;
 
 pub use maps::EXTENSION_CATEGORIES;
 
@@ -79,8 +79,8 @@ pub fn parse(name: &str) -> ParsedTorrent {
     text = extract_all_matches(&mut result.languages, &text, &maps::LANGUAGE_PATTERNS);
 
     // Bit depth
-    static RE_BITDEPTH: Lazy<Regex> =
-        Lazy::new(|| Regex::new(r"(?i)\b(12[- ]?bit|10[- ]?bit|8[- ]?bit)\b").unwrap());
+    static RE_BITDEPTH: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)\b(12[- ]?bit|10[- ]?bit|8[- ]?bit)\b").unwrap());
     if let Some(m) = RE_BITDEPTH.find(&text) {
         let raw = m.as_str().to_lowercase().replace([' ', '-'], "");
         result.bit_depth = Some(raw);
@@ -88,7 +88,7 @@ pub fn parse(name: &str) -> ParsedTorrent {
     }
 
     // 3D
-    static RE_3D: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)\b3D\b").unwrap());
+    static RE_3D: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b3D\b").unwrap());
     result.is_3d = RE_3D.is_match(&text);
 
     // Flags
@@ -104,7 +104,7 @@ pub fn parse(name: &str) -> ParsedTorrent {
     text = extract_first_match(&mut result.network, &text, &maps::NETWORK_PATTERNS);
 
     // Edition
-    static RE_EDITION: Lazy<Regex> = Lazy::new(|| {
+    static RE_EDITION: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)\b(Director'?s[. ]Cut|Extended[. ](?:Cut|Edition)|Unrated|Theatrical[. ](?:Cut|Edition)|Ultimate[. ](?:Cut|Edition)|Criterion|IMAX[. ]Edition|Anniversary[. ]Edition|Collector'?s[. ]Edition|Special[. ]Edition|Deluxe[. ]Edition|Limited[. ]Edition)\b").unwrap()
     });
     if let Some(m) = RE_EDITION.find(&text) {
@@ -113,7 +113,7 @@ pub fn parse(name: &str) -> ParsedTorrent {
     }
 
     // Platform
-    static RE_PLATFORM: Lazy<Regex> = Lazy::new(|| {
+    static RE_PLATFORM: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)\b(PS5|PS4|PS3|PS2|PS[. ]Vita|PSP|Xbox[. ]Series|Xbox[. ]One|Xbox[. ]360|Switch|NSW|3DS|Wii[. ]?U?|PC|macOS|Mac|Linux|Android|iOS)\b").unwrap()
     });
     if let Some(m) = RE_PLATFORM.find(&text) {
@@ -134,8 +134,8 @@ fn extract_episodes(result: &mut ParsedTorrent, text: &str) -> String {
     let mut t = text.to_string();
 
     // S01E02-E10 or S01E02-10 (range — requires hyphen separator)
-    static RE_EP_RANGE: Lazy<Regex> =
-        Lazy::new(|| Regex::new(r"(?i)\bS(\d{1,4})E(\d{1,4})-E?(\d{1,4})\b").unwrap());
+    static RE_EP_RANGE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)\bS(\d{1,4})E(\d{1,4})-E?(\d{1,4})\b").unwrap());
     if let Some(caps) = RE_EP_RANGE.captures(&t) {
         let s: i32 = caps[1].parse().unwrap_or(0);
         let e1: i32 = caps[2].parse().unwrap_or(0);
@@ -154,13 +154,13 @@ fn extract_episodes(result: &mut ParsedTorrent, text: &str) -> String {
     }
 
     // S01E02E03E04 (multi-episode)
-    static RE_EP_MULTI: Lazy<Regex> =
-        Lazy::new(|| Regex::new(r"(?i)\bS(\d{1,4})((?:E\d{1,4}){2,})\b").unwrap());
+    static RE_EP_MULTI: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)\bS(\d{1,4})((?:E\d{1,4}){2,})\b").unwrap());
     if let Some(caps) = RE_EP_MULTI.captures(&t) {
         let s: i32 = caps[1].parse().unwrap_or(0);
         result.season = Some(s);
         result.seasons = vec![s];
-        static RE_ENUM: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)E(\d{1,4})").unwrap());
+        static RE_ENUM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)E(\d{1,4})").unwrap());
         result.episodes = RE_ENUM
             .captures_iter(&caps[2])
             .filter_map(|c| c[1].parse::<i32>().ok())
@@ -172,8 +172,8 @@ fn extract_episodes(result: &mut ParsedTorrent, text: &str) -> String {
     }
 
     // S01-S03 (season range)
-    static RE_SEASON_RANGE: Lazy<Regex> =
-        Lazy::new(|| Regex::new(r"(?i)\bS(\d{1,4})[- ]?S(\d{1,4})\b").unwrap());
+    static RE_SEASON_RANGE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)\bS(\d{1,4})[- ]?S(\d{1,4})\b").unwrap());
     if let Some(caps) = RE_SEASON_RANGE.captures(&t) {
         let s1: i32 = caps[1].parse().unwrap_or(0);
         let s2: i32 = caps[2].parse().unwrap_or(0);
@@ -185,7 +185,8 @@ fn extract_episodes(result: &mut ParsedTorrent, text: &str) -> String {
     }
 
     // S01E02 (standard)
-    static RE_SE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)\bS(\d{1,4})E(\d{1,4})\b").unwrap());
+    static RE_SE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)\bS(\d{1,4})E(\d{1,4})\b").unwrap());
     if let Some(caps) = RE_SE.captures(&t) {
         result.season = Some(caps[1].parse().unwrap_or(0));
         result.episode = Some(caps[2].parse().unwrap_or(0));
@@ -198,7 +199,8 @@ fn extract_episodes(result: &mut ParsedTorrent, text: &str) -> String {
 
     // S01 (season only — without episode)
     // Can't use lookahead with regex crate, so we check manually
-    static RE_SEASON_ONLY: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)\bS(\d{1,4})\b").unwrap());
+    static RE_SEASON_ONLY: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)\bS(\d{1,4})\b").unwrap());
     if let Some(caps) = RE_SEASON_ONLY.captures(&t) {
         let m = caps.get(0).unwrap();
         // Manual negative lookahead: ensure no 'E' follows
@@ -212,8 +214,8 @@ fn extract_episodes(result: &mut ParsedTorrent, text: &str) -> String {
     }
 
     // 1x02 (archive format)
-    static RE_ARCHIVE: Lazy<Regex> =
-        Lazy::new(|| Regex::new(r"(?i)\b(\d{1,2})x(\d{2,3})\b").unwrap());
+    static RE_ARCHIVE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)\b(\d{1,2})x(\d{2,3})\b").unwrap());
     if let Some(caps) = RE_ARCHIVE.captures(&t) {
         result.season = Some(caps[1].parse().unwrap_or(0));
         result.episode = Some(caps[2].parse().unwrap_or(0));
@@ -225,8 +227,9 @@ fn extract_episodes(result: &mut ParsedTorrent, text: &str) -> String {
     }
 
     // Season N Episode M
-    static RE_LONG: Lazy<Regex> =
-        Lazy::new(|| Regex::new(r"(?i)\bSeason[. ](\d{1,4})[. ]Episode[. ](\d{1,4})\b").unwrap());
+    static RE_LONG: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\bSeason[. ](\d{1,4})[. ]Episode[. ](\d{1,4})\b").unwrap()
+    });
     if let Some(caps) = RE_LONG.captures(&t) {
         result.season = Some(caps[1].parse().unwrap_or(0));
         result.episode = Some(caps[2].parse().unwrap_or(0));
@@ -238,8 +241,8 @@ fn extract_episodes(result: &mut ParsedTorrent, text: &str) -> String {
     }
 
     // Part N
-    static RE_PART: Lazy<Regex> =
-        Lazy::new(|| Regex::new(r"(?i)\b(?:Part|Pt)[. ]?(\d{1,3})\b").unwrap());
+    static RE_PART: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)\b(?:Part|Pt)[. ]?(\d{1,3})\b").unwrap());
     if let Some(caps) = RE_PART.captures(&t) {
         result.episode = Some(caps[1].parse().unwrap_or(0));
         result.episodes = vec![result.episode.unwrap()];
@@ -252,8 +255,8 @@ fn extract_episodes(result: &mut ParsedTorrent, text: &str) -> String {
 }
 
 fn extract_year(result: &mut ParsedTorrent, text: &str) -> String {
-    static RE_YEAR: Lazy<Regex> =
-        Lazy::new(|| Regex::new(r"(?:^|[\s.(])((?:19|20)\d{2})(?:[\s.)\-]|$)").unwrap());
+    static RE_YEAR: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?:^|[\s.(])((?:19|20)\d{2})(?:[\s.)\-]|$)").unwrap());
     if let Some(caps) = RE_YEAR.captures(text)
         && let Ok(y) = caps[1].parse::<i32>()
         && (1920..=2030).contains(&y)
@@ -266,7 +269,7 @@ fn extract_year(result: &mut ParsedTorrent, text: &str) -> String {
 }
 
 fn extract_title(result: &mut ParsedTorrent, original: &str) {
-    static RE_TITLE_STOP: Lazy<Regex> = Lazy::new(|| {
+    static RE_TITLE_STOP: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)(?:(?:19|20)\d{2}|S\d{1,4}(?:E\d{1,4})?|\d{3,4}p|(?:H[. ]?26[45]|x26[45]|HEVC|AVC|XviD)|(?:BluRay|WEB[- ]?DL|WEBRip|HDTV|DVDRip|CAM)|(?:REMUX|PROPER|REPACK))").unwrap()
     });
 
@@ -291,8 +294,8 @@ fn extract_title(result: &mut ParsedTorrent, original: &str) {
 }
 
 fn extract_group(result: &mut ParsedTorrent, text: &str) {
-    static RE_GROUP: Lazy<Regex> =
-        Lazy::new(|| Regex::new(r"-([A-Za-z0-9_]{2,20})(?:\[.*\])?$").unwrap());
+    static RE_GROUP: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"-([A-Za-z0-9_]{2,20})(?:\[.*\])?$").unwrap());
     static KNOWN_TAGS: &[&str] = &[
         "720p", "1080p", "2160p", "4320p", "BluRay", "WEB", "HDTV", "DVDRip", "REMUX", "PROPER",
         "REPACK", "EXTENDED", "UNRATED", "IMAX", "H264", "H265", "x264", "x265", "HEVC", "AVC",

@@ -1,8 +1,8 @@
 mod ranking;
 
-use once_cell::sync::Lazy;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use std::sync::LazyLock;
 
 use indexarr_parser::ParsedTorrent;
 
@@ -92,7 +92,7 @@ pub fn classify(parsed: &ParsedTorrent, files: &[FileInfo], name: &str) -> Class
 }
 
 fn detect_xxx(name: &str) -> bool {
-    static RE_XXX: Lazy<Regex> = Lazy::new(|| {
+    static RE_XXX: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)\b(?:xxx|porn|adult|18\+|nsfw|brazzers|mofos|bangbros|naughty[. ]america|reality[. ]kings|pornhub|xvideos|xhamster|hentai[. ](?:anime|manga))\b").unwrap()
     });
     RE_XXX.is_match(name)
@@ -122,7 +122,7 @@ fn detect_anime(name: &str, group: Option<&str>) -> bool {
         return true;
     }
     // Bracketed fansub group pattern: [GroupName]
-    static RE_FANSUB: Lazy<Regex> = Lazy::new(|| Regex::new(r"^\[([^\]]+)\]").unwrap());
+    static RE_FANSUB: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\[([^\]]+)\]").unwrap());
     RE_FANSUB.is_match(name)
 }
 
@@ -224,9 +224,9 @@ fn classify_content(
     }
 
     // Music detection: name pattern "Artist - Title" + music descriptors
-    static RE_MUSIC: Lazy<Regex> =
-        Lazy::new(|| Regex::new(r"(?i)^[^/\n]{2,40}\s+-\s+[^/\n]{2,}").unwrap());
-    static RE_MUSIC_DESC: Lazy<Regex> = Lazy::new(|| {
+    static RE_MUSIC: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)^[^/\n]{2,40}\s+-\s+[^/\n]{2,}").unwrap());
+    static RE_MUSIC_DESC: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)\b(?:remastered|deluxe[. ]edition|EP|Single|Album|Discography|FLAC|MP3|320kbps|V0)\b").unwrap()
     });
     if RE_MUSIC.is_match(name)
@@ -237,7 +237,7 @@ fn classify_content(
     }
 
     // Audiobook
-    static RE_AUDIOBOOK: Lazy<Regex> = Lazy::new(|| {
+    static RE_AUDIOBOOK: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)\b(?:audiobook|unabridged|narrated[. ]by|audible)\b").unwrap()
     });
     if RE_AUDIOBOOK.is_match(name) {
@@ -245,9 +245,9 @@ fn classify_content(
     }
 
     // Software / version number detection
-    static RE_VERSION: Lazy<Regex> =
-        Lazy::new(|| Regex::new(r"(?i)\bv?\d+\.\d+(?:\.\d+)+\b").unwrap());
-    static RE_SOFTWARE: Lazy<Regex> = Lazy::new(|| {
+    static RE_VERSION: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)\bv?\d+\.\d+(?:\.\d+)+\b").unwrap());
+    static RE_SOFTWARE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)\b(?:portable|installer|setup|crack|keygen|patch|serial|license|registration|activation|multilingual)\b").unwrap()
     });
     if RE_SOFTWARE.is_match(name)
@@ -263,7 +263,7 @@ fn classify_content(
     }
 
     // Game keywords
-    static RE_GAME: Lazy<Regex> = Lazy::new(|| {
+    static RE_GAME: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)\b(?:v\d+\.\d+.*(?:GOG|Steam|Epic)|Update[. ]\d|DLC[. ]Pack|Build[. ]\d+|Early[. ]Access)\b").unwrap()
     });
     if RE_GAME.is_match(name) {
