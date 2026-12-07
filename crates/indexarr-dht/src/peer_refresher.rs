@@ -54,33 +54,24 @@ pub async fn run_peer_refresher(
 
         tracing::debug!(count = batch.len(), "peer refresher: querying DHT");
         let discovered = engine.discover_peers(&batch).await;
+        let (ordered_hashes, peer_counts) = ordered_refresh_arrays(batch, &discovered);
+        let updated = peer_counts.iter().filter(|&&count| count > 0).count();
 
-        let _ = sqlx::query("UPDATE torrents SET scraped_at = NOW() WHERE info_hash = ANY($1)")
-            .bind(&batch)
-            .execute(&pool)
-            .await;
-
-        let mut updated = 0usize;
-        for entry in discovered.iter() {
-            let count = entry.value().len() as i32;
-            if count == 0 {
-                continue;
-            }
-            let _ = sqlx::query(
-                "UPDATE torrents \
-                 SET peer_count = GREATEST(peer_count, $2), \
-                     announced_at = NOW() \
-                 WHERE info_hash = $1",
-            )
-            .bind(entry.key().as_str())
-            .bind(count)
-            .execute(&pool)
-            .await;
-            updated += 1;
-        }
+        let _ = sqlx::query(
+            "UPDATE torrents AS t SET \
+               scraped_at = NOW(), \
+               peer_count = CASE WHEN u.peers > 0 THEN GREATEST(t.peer_count, u.peers) ELSE t.peer_count END, \
+               announced_at = CASE WHEN u.peers > 0 THEN NOW() ELSE t.announced_at END \
+             FROM UNNEST($1::text[], $2::int4[]) AS u(info_hash, peers) \
+             WHERE t.info_hash = u.info_hash",
+        )
+        .bind(&ordered_hashes)
+        .bind(&peer_counts)
+        .execute(&pool)
+        .await;
 
         tracing::info!(
-            batch = batch.len(),
+            batch = ordered_hashes.len(),
             found = discovered.len(),
             updated,
             "peer refresher: cycle complete"
@@ -90,4 +81,55 @@ pub async fn run_peer_refresher(
     }
 
     tracing::info!("peer refresher stopped");
+}
+
+fn ordered_refresh_arrays(
+    mut batch: Vec<String>,
+    discovered: &dashmap::DashMap<String, Vec<std::net::SocketAddr>>,
+) -> (Vec<String>, Vec<i32>) {
+    batch.sort();
+    batch.dedup();
+    let counts = batch
+        .iter()
+        .map(|hash| {
+            discovered
+                .get(hash)
+                .map(|entry| entry.value().len() as i32)
+                .unwrap_or(0)
+        })
+        .collect();
+    (batch, counts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ordered_refresh_arrays;
+
+    #[test]
+    fn ordered_refresh_arrays_sorts_dedups_and_aligns_counts() {
+        let discovered = dashmap::DashMap::new();
+        discovered.insert(
+            "bbbb".to_string(),
+            vec!["198.51.100.1:6881".parse().unwrap()],
+        );
+        discovered.insert(
+            "aaaa".to_string(),
+            vec![
+                "198.51.100.2:6881".parse().unwrap(),
+                "198.51.100.3:6881".parse().unwrap(),
+            ],
+        );
+
+        let (hashes, counts) = ordered_refresh_arrays(
+            vec![
+                "cccc".to_string(),
+                "aaaa".to_string(),
+                "bbbb".to_string(),
+                "aaaa".to_string(),
+            ],
+            &discovered,
+        );
+        assert_eq!(hashes, vec!["aaaa", "bbbb", "cccc"]);
+        assert_eq!(counts, vec![2, 1, 0]);
+    }
 }

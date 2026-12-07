@@ -398,7 +398,8 @@ impl MetadataResolver {
                UPDATE torrents t \
                SET resolve_attempts = t.resolve_attempts + 1, \
                    retry_after = NOW() + INTERVAL '10 minutes' \
-               FROM ranked r WHERE t.info_hash = r.info_hash \
+               FROM (SELECT info_hash, lane, lane_row FROM ranked ORDER BY info_hash ASC) r \
+               WHERE t.info_hash = r.info_hash \
                RETURNING t.info_hash, t.source, t.resolve_attempts, r.lane, r.lane_row \
              ) \
              SELECT info_hash, source, resolve_attempts \
