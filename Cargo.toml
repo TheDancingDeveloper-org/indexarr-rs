@@ -21,7 +21,7 @@ default-members = ["."]
 
 [package]
 name = "indexarr"
-version = "0.3.2"
+version = "0.3.3"
 edition = "2024"
 rust-version.workspace = true
 license = "AGPL-3.0-only"
@@ -61,7 +61,7 @@ reqwest.workspace = true
 windows-service = "0.8"
 
 [workspace.package]
-version = "0.3.2"
+version = "0.3.3"
 edition = "2024"
 rust-version = "1.100"
 license = "AGPL-3.0-only"
