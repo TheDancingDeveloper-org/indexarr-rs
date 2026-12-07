@@ -2,6 +2,7 @@
 name = "indexarr-bep28"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "BEP 28 (Tracker Exchange / lt_tex) extended-message codec, staging ground for upstreaming into librtbit-peer-protocol"
 
