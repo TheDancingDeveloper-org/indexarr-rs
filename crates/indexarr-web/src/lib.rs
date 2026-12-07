@@ -23,7 +23,7 @@ use state::AppState;
 
 /// How long a connection on the public sync port may sit without moving any
 /// bytes. Sync clients give up on a request after 30 seconds.
-const SYNC_CONN_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const SYNC_CONN_IDLE_TIMEOUT: Duration = Duration::from_mins(1);
 
 /// Build the full Axum application router.
 pub fn build_router(state: Arc<AppState>) -> Router {

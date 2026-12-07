@@ -99,7 +99,7 @@ impl TmdbClient {
             failure_count: AtomicU64::new(0),
             failure_threshold: 5,
             circuit_open_until: Mutex::new(None),
-            reset_timeout: Duration::from_secs(60),
+            reset_timeout: Duration::from_mins(1),
         }
     }
 

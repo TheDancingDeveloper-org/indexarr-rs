@@ -67,7 +67,7 @@ pub async fn run_hash_ingest(pool: PgPool, shared: Arc<DhtSharedState>, cancel: 
         // Circuit breaker on DB errors
         if consecutive_errors > 20 {
             tracing::warn!("ingest circuit breaker — sleeping 60s");
-            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            tokio::time::sleep(std::time::Duration::from_mins(1)).await;
             consecutive_errors = 0;
             continue;
         }

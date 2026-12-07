@@ -23,7 +23,7 @@ pub async fn run_peer_refresher(
     );
 
     // Give the DHT routing table time to populate before the first scan.
-    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+    tokio::time::sleep(std::time::Duration::from_mins(1)).await;
 
     loop {
         if cancel.is_cancelled() {
