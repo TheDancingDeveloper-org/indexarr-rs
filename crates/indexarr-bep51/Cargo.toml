@@ -2,6 +2,7 @@
 name = "indexarr-bep51"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "BEP 51 (DHT Infohash Indexing) message types and codec, staging ground for upstreaming into librtbit-dht"
 

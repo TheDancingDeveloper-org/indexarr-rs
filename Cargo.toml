@@ -23,23 +23,28 @@ default-members = ["."]
 name = "indexarr"
 version = "0.3.2"
 edition = "2024"
+rust-version.workspace = true
 license = "AGPL-3.0-only"
+repository.workspace = true
 description = "Decentralized torrent indexing with DHT crawling, content classification, and P2P sync"
+
+[lints]
+workspace = true
 
 [[bin]]
 name = "indexarr"
 path = "src/main.rs"
 
 [dependencies]
-indexarr-core = { path = "crates/indexarr-core" }
-indexarr-identity = { path = "crates/indexarr-identity" }
-indexarr-search = { path = "crates/indexarr-search" }
-indexarr-web = { path = "crates/indexarr-web" }
+indexarr-core.workspace = true
+indexarr-identity.workspace = true
+indexarr-search.workspace = true
+indexarr-web.workspace = true
 
-indexarr-dht = { path = "crates/indexarr-dht" }
-indexarr-announcer = { path = "crates/indexarr-announcer" }
-indexarr-sync = { path = "crates/indexarr-sync" }
-indexarr-xmpp = { path = "crates/indexarr-xmpp" }
+indexarr-dht.workspace = true
+indexarr-announcer.workspace = true
+indexarr-sync.workspace = true
+indexarr-xmpp.workspace = true
 
 openssl = { version = "0.10", features = ["vendored"], optional = true }
 
@@ -58,6 +63,7 @@ windows-service = "0.8"
 [workspace.package]
 version = "0.3.2"
 edition = "2024"
+rust-version = "1.100"
 license = "AGPL-3.0-only"
 repository = "https://github.com/TheDancingDeveloper-org/indexarr-rs"
 
@@ -66,11 +72,11 @@ all = { level = "warn", priority = -1 }
 
 [workspace.lints.rust]
 unused = "warn"
+raw_borrows_via_references = "warn"
 
 [workspace.dependencies]
 # Async runtime
 tokio = { version = "1", features = ["full"] }
-tokio-stream = "0.1"
 tokio-util = "0.7"
 
 # Web framework
@@ -90,7 +96,6 @@ reqwest = { version = "0.13", default-features = false, features = ["json", "rus
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 quick-xml = "0.41"
-serde_yaml = "0.9"
 
 # Logging
 tracing = "0.1"
@@ -116,7 +121,6 @@ parking_lot = "0.12"
 
 # Util
 chrono = { version = "0.4", features = ["serde"] }
-uuid = { version = "1", features = ["v4", "serde"] }
 url = "2"
 hex = "0.4"
 dotenvy = "0.15"
@@ -126,12 +130,9 @@ indexarr-core = { path = "crates/indexarr-core" }
 indexarr-identity = { path = "crates/indexarr-identity" }
 indexarr-search = { path = "crates/indexarr-search" }
 indexarr-web = { path = "crates/indexarr-web" }
-indexarr-parser = { path = "crates/indexarr-parser" }
-indexarr-classifier = { path = "crates/indexarr-classifier" }
 indexarr-dht = { path = "crates/indexarr-dht" }
 indexarr-announcer = { path = "crates/indexarr-announcer" }
 indexarr-sync = { path = "crates/indexarr-sync" }
-indexarr-tmdb = { path = "crates/indexarr-tmdb" }
 indexarr-xmpp = { path = "crates/indexarr-xmpp" }
 
 [features]
