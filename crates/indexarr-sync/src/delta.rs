@@ -167,17 +167,23 @@ impl DeltaExporter {
         gz.finish()?;
         let content_hash = hex::encode(hasher.finalize());
 
-        // Mark exported torrents with sequence
-        let hashes: Vec<String> = rows
+        // Mark exported torrents with sequence in ascending info_hash order
+        // so batch row locks match other writers.
+        let mut hashes: Vec<String> = rows
             .iter()
             .map(|r| r.get::<String, _>("info_hash"))
             .collect();
+        hashes.sort();
         for chunk in hashes.chunks(500) {
-            sqlx::query("UPDATE torrents SET sync_sequence = $1 WHERE info_hash = ANY($2)")
-                .bind(sequence)
-                .bind(chunk)
-                .execute(pool)
-                .await?;
+            sqlx::query(
+                "UPDATE torrents AS t SET sync_sequence = $1 \
+                 FROM UNNEST($2::text[]) AS u(info_hash) \
+                 WHERE t.info_hash = u.info_hash",
+            )
+            .bind(sequence)
+            .bind(chunk)
+            .execute(pool)
+            .await?;
         }
 
         // Save sequence

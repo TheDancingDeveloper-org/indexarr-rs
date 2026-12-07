@@ -17,6 +17,23 @@ pub async fn init_db(settings: &Settings) -> Result<PgPool, sqlx::Error> {
     Ok(pool)
 }
 
+async fn is_data_migration_applied(pool: &PgPool, name: &str) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM schema_data_migrations WHERE name = $1)")
+        .bind(name)
+        .fetch_one(pool)
+        .await
+}
+
+async fn mark_data_migration_applied(pool: &PgPool, name: &str) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO schema_data_migrations (name) VALUES ($1) ON CONFLICT (name) DO NOTHING",
+    )
+    .bind(name)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 async fn run_migrations(pool: &PgPool) -> Result<(), sqlx::Error> {
     // Create tables
     sqlx::raw_sql(SCHEMA_SQL).execute(pool).await?;
@@ -42,40 +59,57 @@ async fn run_migrations(pool: &PgPool) -> Result<(), sqlx::Error> {
     // before every file and classification row had been stored. Requeue only
     // locally resolved sources that are missing classification; synced and
     // imported historical rows intentionally may not have local content data.
-    let repaired = sqlx::query(
-        "WITH incomplete AS ( \
-             SELECT t.info_hash FROM torrents t \
+    const MIGRATION_REQUEUE_INCOMPLETE: &str = "requeue_incomplete_local_resolutions_v1";
+    if !is_data_migration_applied(pool, MIGRATION_REQUEUE_INCOMPLETE).await? {
+        let mut incomplete: Vec<String> = sqlx::query_scalar(
+            "SELECT t.info_hash FROM torrents t \
              WHERE t.source IN ('bep51', 'upload') \
                AND t.resolved_at IS NOT NULL \
-               AND NOT EXISTS (SELECT 1 FROM torrent_content c WHERE c.info_hash = t.info_hash) \
-         ), removed_files AS ( \
-             DELETE FROM torrent_files f USING incomplete i \
-             WHERE f.info_hash = i.info_hash \
-         ) \
-         UPDATE torrents t SET resolved_at = NULL, retry_after = NULL, priority = TRUE \
-         FROM incomplete i WHERE t.info_hash = i.info_hash",
-    )
-    .execute(pool)
-    .await?
-    .rows_affected();
-    if repaired > 0 {
-        tracing::info!(
-            rows = repaired,
-            "requeued incomplete local metadata resolutions"
-        );
+               AND NOT EXISTS (SELECT 1 FROM torrent_content c WHERE c.info_hash = t.info_hash)",
+        )
+        .fetch_all(pool)
+        .await?;
+        incomplete.sort();
+        incomplete.dedup();
+        if !incomplete.is_empty() {
+            for chunk in incomplete.chunks(10_000) {
+                sqlx::query(
+                    "WITH removed_files AS ( \
+                         DELETE FROM torrent_files f \
+                         USING UNNEST($1::text[]) AS u(info_hash) \
+                         WHERE f.info_hash = u.info_hash \
+                     ) \
+                     UPDATE torrents t SET resolved_at = NULL, retry_after = NULL, priority = TRUE \
+                     FROM UNNEST($1::text[]) AS u(info_hash) \
+                     WHERE t.info_hash = u.info_hash",
+                )
+                .bind(chunk)
+                .execute(pool)
+                .await?;
+            }
+            tracing::info!(
+                rows = incomplete.len(),
+                "requeued incomplete local metadata resolutions"
+            );
+        }
+        mark_data_migration_applied(pool, MIGRATION_REQUEUE_INCOMPLETE).await?;
     }
 
     // Versions before the issue #3 fix inserted random get_peers lookup
     // targets as if they were observed info-hashes. The get_peers source was
     // exclusive to that broken crawler path, so unresolved rows from it are
     // not valid discoveries and only cause guaranteed BEP 9 failures.
-    let removed =
-        sqlx::query("DELETE FROM torrents WHERE source = 'get_peers' AND resolved_at IS NULL")
-            .execute(pool)
-            .await?
-            .rows_affected();
-    if removed > 0 {
-        tracing::info!(rows = removed, "removed invalid random get_peers targets");
+    const MIGRATION_REMOVE_GET_PEERS: &str = "remove_invalid_get_peers_targets_v1";
+    if !is_data_migration_applied(pool, MIGRATION_REMOVE_GET_PEERS).await? {
+        let removed =
+            sqlx::query("DELETE FROM torrents WHERE source = 'get_peers' AND resolved_at IS NULL")
+                .execute(pool)
+                .await?
+                .rows_affected();
+        if removed > 0 {
+            tracing::info!(rows = removed, "removed invalid random get_peers targets");
+        }
+        mark_data_migration_applied(pool, MIGRATION_REMOVE_GET_PEERS).await?;
     }
 
     // Set up full-text search trigger (PostgreSQL only)
@@ -86,43 +120,51 @@ async fn run_migrations(pool: &PgPool) -> Result<(), sqlx::Error> {
     // Sync deltas previously stored JSON `null` (`'null'::jsonb`) in `trackers`,
     // which causes `jsonb_array_length(trackers)` to fail with "cannot get array
     // length of a scalar". Normalize those rows to SQL NULL.
-    let normalized_trackers = sqlx::query(
-        "UPDATE torrents SET trackers = NULL \
-         WHERE trackers IS NOT NULL AND jsonb_typeof(trackers) != 'array'",
-    )
-    .execute(pool)
-    .await?
-    .rows_affected();
-    if normalized_trackers > 0 {
-        tracing::info!(
-            rows = normalized_trackers,
-            "normalized non-array jsonb trackers to NULL"
-        );
+    const MIGRATION_NORMALIZE_TRACKERS: &str = "normalize_non_array_jsonb_trackers_v1";
+    if !is_data_migration_applied(pool, MIGRATION_NORMALIZE_TRACKERS).await? {
+        let normalized_trackers = sqlx::query(
+            "UPDATE torrents SET trackers = NULL \
+             WHERE trackers IS NOT NULL AND jsonb_typeof(trackers) != 'array'",
+        )
+        .execute(pool)
+        .await?
+        .rows_affected();
+        if normalized_trackers > 0 {
+            tracing::info!(
+                rows = normalized_trackers,
+                "normalized non-array jsonb trackers to NULL"
+            );
+        }
+        mark_data_migration_applied(pool, MIGRATION_NORMALIZE_TRACKERS).await?;
     }
 
     // Mark historical peerless BEP 51 samples as `no_peers` so the resolver
     // stops churning on dead swarms and can drain the active queue.
-    let marked_dead = sqlx::query(
-        "UPDATE torrents t \
-         SET no_peers = TRUE, retry_after = NULL \
-         WHERE t.resolved_at IS NULL \
-           AND t.no_peers IS NOT TRUE \
-           AND t.source = 'bep51' \
-           AND EXISTS ( \
-               SELECT 1 FROM resolver_attempt_events e \
-               WHERE e.info_hash = t.info_hash \
-                 AND NOT e.success \
-                 AND e.candidate_peers = 0 \
-           )",
-    )
-    .execute(pool)
-    .await?
-    .rows_affected();
-    if marked_dead > 0 {
-        tracing::info!(
-            rows = marked_dead,
-            "marked peerless unresolved bep51 hashes as no_peers"
-        );
+    const MIGRATION_MARK_PEERLESS_BEP51: &str = "mark_historical_peerless_bep51_no_peers_v1";
+    if !is_data_migration_applied(pool, MIGRATION_MARK_PEERLESS_BEP51).await? {
+        let marked_dead = sqlx::query(
+            "UPDATE torrents t \
+             SET no_peers = TRUE, retry_after = NULL \
+             WHERE t.resolved_at IS NULL \
+               AND t.no_peers IS NOT TRUE \
+               AND t.source = 'bep51' \
+               AND EXISTS ( \
+                   SELECT 1 FROM resolver_attempt_events e \
+                   WHERE e.info_hash = t.info_hash \
+                     AND NOT e.success \
+                     AND e.candidate_peers = 0 \
+               )",
+        )
+        .execute(pool)
+        .await?
+        .rows_affected();
+        if marked_dead > 0 {
+            tracing::info!(
+                rows = marked_dead,
+                "marked peerless unresolved bep51 hashes as no_peers"
+            );
+        }
+        mark_data_migration_applied(pool, MIGRATION_MARK_PEERLESS_BEP51).await?;
     }
 
     sqlx::raw_sql(
@@ -135,14 +177,18 @@ async fn run_migrations(pool: &PgPool) -> Result<(), sqlx::Error> {
     .await?;
 
     // Backfill any rows missing search_vector
-    let result = sqlx::raw_sql(BACKFILL_SEARCH_VECTOR_SQL)
-        .execute(pool)
-        .await?;
-    if result.rows_affected() > 0 {
-        tracing::info!(
-            rows = result.rows_affected(),
-            "backfilled search_vector for existing torrents"
-        );
+    const MIGRATION_BACKFILL_SEARCH_VECTOR: &str = "backfill_torrents_search_vector_v1";
+    if !is_data_migration_applied(pool, MIGRATION_BACKFILL_SEARCH_VECTOR).await? {
+        let result = sqlx::raw_sql(BACKFILL_SEARCH_VECTOR_SQL)
+            .execute(pool)
+            .await?;
+        if result.rows_affected() > 0 {
+            tracing::info!(
+                rows = result.rows_affected(),
+                "backfilled search_vector for existing torrents"
+            );
+        }
+        mark_data_migration_applied(pool, MIGRATION_BACKFILL_SEARCH_VECTOR).await?;
     }
 
     Ok(())
@@ -392,6 +438,12 @@ CREATE TABLE IF NOT EXISTS peer_records (
 );
 
 CREATE INDEX IF NOT EXISTS idx_peer_records_expiry ON peer_records (expiry);
+
+-- One-time data migrations executed on startup
+CREATE TABLE IF NOT EXISTS schema_data_migrations (
+    name        VARCHAR(100) PRIMARY KEY,
+    applied_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
 "#;
 
 const SEARCH_VECTOR_TRIGGER_SQL: &str = r#"

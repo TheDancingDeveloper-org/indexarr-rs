@@ -259,14 +259,7 @@ impl TorrentAnnouncer {
             return Ok(());
         }
 
-        let mut hashes = Vec::with_capacity(results.len());
-        let mut seeds = Vec::with_capacity(results.len());
-        let mut peers = Vec::with_capacity(results.len());
-        for (hash, result) in results {
-            hashes.push(hash.clone());
-            seeds.push(result.seeds);
-            peers.push(result.peers);
-        }
+        let (hashes, seeds, peers) = ordered_harvest_arrays(results);
 
         sqlx::query(
             "UPDATE torrents AS t SET \
@@ -292,6 +285,26 @@ impl TorrentAnnouncer {
 struct HarvestResult {
     seeds: i32,
     peers: i32,
+}
+
+fn ordered_harvest_arrays(
+    results: &[(String, HarvestResult)],
+) -> (Vec<String>, Vec<i32>, Vec<i32>) {
+    let mut ordered: Vec<(&str, i32, i32)> = results
+        .iter()
+        .map(|(hash, result)| (hash.as_str(), result.seeds, result.peers))
+        .collect();
+    ordered.sort_unstable_by(|a, b| a.0.cmp(b.0));
+
+    let mut hashes = Vec::with_capacity(ordered.len());
+    let mut seeds = Vec::with_capacity(ordered.len());
+    let mut peers = Vec::with_capacity(ordered.len());
+    for (hash, s, p) in ordered {
+        hashes.push(hash.to_string());
+        seeds.push(s);
+        peers.push(p);
+    }
+    (hashes, seeds, peers)
 }
 
 /// Parse tracker URLs from JSON or use defaults.
@@ -460,7 +473,7 @@ fn extract_bencode_int_bytes(data: &[u8], key: &[u8]) -> Option<i32> {
 
 #[cfg(test)]
 mod config_tests {
-    use super::effective_announce_port;
+    use super::{HarvestResult, effective_announce_port, ordered_harvest_arrays};
 
     #[test]
     fn zero_announce_override_uses_dht_listen_port() {
@@ -470,5 +483,25 @@ mod config_tests {
     #[test]
     fn explicit_announce_override_can_differ_from_listen_port() {
         assert_eq!(effective_announce_port(45_678, 6882), 45_678);
+    }
+
+    #[test]
+    fn ordered_harvest_arrays_sorts_ascending_with_aligned_counts() {
+        let results = vec![
+            (
+                "ffff".to_string(),
+                HarvestResult {
+                    seeds: 10,
+                    peers: 2,
+                },
+            ),
+            ("1111".to_string(), HarvestResult { seeds: 3, peers: 1 }),
+            ("8888".to_string(), HarvestResult { seeds: 7, peers: 4 }),
+        ];
+
+        let (hashes, seeds, peers) = ordered_harvest_arrays(&results);
+        assert_eq!(hashes, vec!["1111", "8888", "ffff"]);
+        assert_eq!(seeds, vec![3, 7, 10]);
+        assert_eq!(peers, vec![1, 4, 2]);
     }
 }
