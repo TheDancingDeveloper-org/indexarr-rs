@@ -138,7 +138,8 @@ Common settings include:
 | `INDEXARR_WORKERS` | `http_server,dht_crawler,resolver,announcer,sync` | Workers started by default |
 | `INDEXARR_DHT_INSTANCES` | `4` | Number of DHT instances |
 | `INDEXARR_DHT_BASE_PORT` | `6881` | First DHT port; additional ports are allocated from it |
-| `INDEXARR_RESOLVE_WORKERS` | `20` | Concurrent metadata resolvers |
+| `INDEXARR_RESOLVE_WORKERS` | `128` | Concurrent metadata resolvers |
+| `INDEXARR_RESOLVE_TIMEOUT` | `8` | Per-peer BEP 9 metadata fetch timeout (seconds) |
 | `INDEXARR_ANNOUNCER_ENABLED` | `true` | Enable tracker announcing |
 | `INDEXARR_SYNC_ENABLED` | `true` | Enable P2P synchronization |
 | `INDEXARR_SYNC_PEERS` | `["https://bootstrap.indexarr.net"]` | Bootstrap and sync peers (JSON list) |

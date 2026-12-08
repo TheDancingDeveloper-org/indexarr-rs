@@ -38,7 +38,8 @@ services:
       INDEXARR_PORT: "8080"
       INDEXARR_DHT_INSTANCES: "${INDEXARR_DHT_INSTANCES:-4}"
       INDEXARR_DHT_BASE_PORT: "6881"
-      INDEXARR_RESOLVE_WORKERS: "${INDEXARR_RESOLVE_WORKERS:-20}"
+      INDEXARR_RESOLVE_WORKERS: "${INDEXARR_RESOLVE_WORKERS:-128}"
+      INDEXARR_RESOLVE_TIMEOUT: "${INDEXARR_RESOLVE_TIMEOUT:-8}"
       INDEXARR_ANNOUNCER_ENABLED: "${INDEXARR_ANNOUNCER_ENABLED:-true}"
       INDEXARR_ANNOUNCER_POOL_SIZE: "${INDEXARR_ANNOUNCER_POOL_SIZE:-1000}"
       INDEXARR_SYNC_ENABLED: "${INDEXARR_SYNC_ENABLED:-true}"
@@ -60,6 +61,10 @@ services:
       - "6890:6890"
       - "6895:6895/udp"
     restart: unless-stopped
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
     volumes:
       - indexarr-data:/app/data
     command: ["--all"]
