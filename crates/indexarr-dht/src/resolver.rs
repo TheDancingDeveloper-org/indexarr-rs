@@ -48,7 +48,7 @@ const PRIORITY_UPLOAD_NUMERATOR: usize = 1;
 const PRIORITY_UPLOAD_DENOMINATOR: usize = 4;
 const TRACKER_DISCOVERY_TIMEOUT: Duration = Duration::from_millis(1500);
 const BATCH_SCRAPE_TIMEOUT: Duration = Duration::from_millis(900);
-const MAX_CLAIM_BATCH: usize = 64;
+const MAX_CLAIM_BATCH: usize = 128;
 const MAX_PEERS_PER_HASH: usize = 12;
 const SKIP_TRACKER_FALLBACK_DHT_PEERS: usize = 8;
 const BAD_PEER_MAX_ENTRIES: usize = 16_384;
@@ -221,7 +221,7 @@ impl MetadataResolver {
         let semaphore = Arc::new(tokio::sync::Semaphore::new(self.workers));
         let bad_peers = Arc::new(BadPeerCache::default());
 
-        let (batch_tx, mut batch_rx) = tokio::sync::mpsc::channel(1);
+        let (batch_tx, mut batch_rx) = tokio::sync::mpsc::channel(2);
         let producer_pool = self.pool.clone();
         let producer_engine = self.engine.clone();
         let producer_shared = self.shared.clone();
@@ -329,9 +329,12 @@ impl MetadataResolver {
                     .get(&hash)
                     .map(|e| e.value().clone())
                     .unwrap_or_default();
-                let confirmed_zero_swarm = Id20::from_str(&hash)
-                    .ok()
-                    .is_some_and(|id| scrape.is_confirmed_zero_swarm(&id));
+                let skip_tracker_if_no_dht = Id20::from_str(&hash).ok().is_some_and(|id| {
+                    scrape.is_confirmed_zero_swarm(&id)
+                        || (job.attempt >= 2
+                            && job.source == "bep51"
+                            && scrape.is_confirmed_zero_seeders(&id))
+                });
 
                 let permit = tokio::select! {
                     () = self.cancel.cancelled() => break,
@@ -367,7 +370,7 @@ impl MetadataResolver {
                         peer_id,
                         &tracker_discovery,
                         &bad_peers,
-                        confirmed_zero_swarm,
+                        skip_tracker_if_no_dht,
                     )
                     .await
                     {
@@ -1243,8 +1246,8 @@ mod tests {
     fn claim_batch_limit_clamps_to_max_batch() {
         assert_eq!(claim_batch_limit(0), 1);
         assert_eq!(claim_batch_limit(32), 32);
-        assert_eq!(claim_batch_limit(64), 64);
-        assert_eq!(claim_batch_limit(512), 64);
+        assert_eq!(claim_batch_limit(128), 128);
+        assert_eq!(claim_batch_limit(512), 128);
     }
 
     #[test]

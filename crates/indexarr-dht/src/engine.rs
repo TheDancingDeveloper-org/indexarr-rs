@@ -110,7 +110,7 @@ impl DhtEngine {
         }
 
         let instance_count = self.instances.len();
-        let max_concurrent = (instance_count * 32).max(32);
+        let max_concurrent = (instance_count * 64).max(64);
         let mut lookups = Vec::with_capacity(info_hashes.len());
 
         for (i, hash_hex) in info_hashes.iter().enumerate() {
