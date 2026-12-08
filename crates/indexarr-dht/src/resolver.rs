@@ -47,8 +47,9 @@ const NEW_BEP51_DENOMINATOR: usize = 2;
 const PRIORITY_UPLOAD_NUMERATOR: usize = 1;
 const PRIORITY_UPLOAD_DENOMINATOR: usize = 4;
 const TRACKER_DISCOVERY_TIMEOUT: Duration = Duration::from_millis(1500);
-const MAX_CLAIM_BATCH: usize = 256;
+const MAX_CLAIM_BATCH: usize = 64;
 const OUTAGE_MIN_BATCH_SIZE: usize = 16;
+const OUTAGE_INITIAL_BACKOFF_SECS: u64 = 2;
 const OUTAGE_BACKOFF_BASE_SECS: u64 = 10;
 const OUTAGE_BACKOFF_MAX_SECS: u64 = 30;
 
@@ -61,8 +62,12 @@ fn is_suspected_network_outage(batch_len: usize, discovered_hashes: usize) -> bo
 }
 
 fn outage_backoff_secs(consecutive_outages: u32) -> u64 {
-    let step = consecutive_outages.clamp(1, 3) as u64;
-    (OUTAGE_BACKOFF_BASE_SECS * step).min(OUTAGE_BACKOFF_MAX_SECS)
+    match consecutive_outages {
+        0 | 1 => OUTAGE_INITIAL_BACKOFF_SECS,
+        2 => OUTAGE_BACKOFF_BASE_SECS,
+        3 => OUTAGE_BACKOFF_BASE_SECS * 2,
+        _ => OUTAGE_BACKOFF_MAX_SECS,
+    }
 }
 
 type FetchSuccess = (
@@ -1024,9 +1029,9 @@ mod tests {
     #[test]
     fn claim_batch_limit_clamps_to_max_batch() {
         assert_eq!(claim_batch_limit(0), 1);
-        assert_eq!(claim_batch_limit(128), 128);
-        assert_eq!(claim_batch_limit(256), 256);
-        assert_eq!(claim_batch_limit(512), 256);
+        assert_eq!(claim_batch_limit(32), 32);
+        assert_eq!(claim_batch_limit(64), 64);
+        assert_eq!(claim_batch_limit(512), 64);
     }
 
     #[test]
@@ -1035,9 +1040,10 @@ mod tests {
         assert!(is_suspected_network_outage(16, 0));
         assert!(is_suspected_network_outage(128, 0));
         assert!(!is_suspected_network_outage(128, 1));
-        assert_eq!(outage_backoff_secs(1), 10);
-        assert_eq!(outage_backoff_secs(2), 20);
-        assert_eq!(outage_backoff_secs(3), 30);
+        assert_eq!(outage_backoff_secs(1), 2);
+        assert_eq!(outage_backoff_secs(2), 10);
+        assert_eq!(outage_backoff_secs(3), 20);
+        assert_eq!(outage_backoff_secs(4), 30);
         assert_eq!(outage_backoff_secs(10), 30);
     }
 
