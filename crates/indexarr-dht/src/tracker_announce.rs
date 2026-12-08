@@ -207,33 +207,39 @@ impl TrackerDiscovery {
             .collect()
     }
 
-    /// Batch-scrape up to 74 info-hashes in a single BEP 15 UDP packet per
-    /// tracker, returning aggregate `(seeders, leechers)` counts across all
-    /// responding trackers.
+    /// Batch-scrape info-hashes in chunks of up to 74 per BEP 15 UDP packet
+    /// across all resolved trackers, returning aggregate `(seeders, leechers)`.
     pub async fn batch_scrape(&self, info_hashes: &[Id20], timeout: Duration) -> BatchScrapeResult {
         if self.trackers.is_empty() || info_hashes.is_empty() {
             return BatchScrapeResult::default();
         }
-        let target_hashes = &info_hashes[..info_hashes.len().min(BEP15_MAX_SCRAPE_HASHES)];
         let addrs = self.resolved_udp_addrs().await;
         if addrs.is_empty() {
             return BatchScrapeResult::default();
         }
 
-        let futs = addrs
-            .into_iter()
-            .map(|addr| self.scrape_single_tracker(addr, target_hashes, timeout));
+        let futs = addrs.into_iter().flat_map(|addr| {
+            info_hashes
+                .chunks(BEP15_MAX_SCRAPE_HASHES)
+                .map(move |chunk| async move {
+                    self.scrape_single_tracker(addr, chunk, timeout)
+                        .await
+                        .map(|res| (addr, chunk, res))
+                })
+        });
         let results = futures::future::join_all(futs).await;
 
+        let mut responding_addrs = HashSet::new();
         let mut summary = BatchScrapeResult::default();
-        for res in results.into_iter().flatten() {
-            summary.responding_trackers += 1;
+        for (addr, chunk, res) in results.into_iter().flatten() {
+            responding_addrs.insert(addr);
             for (i, (seeders, leechers)) in res.into_iter().enumerate() {
-                let entry = summary.counts.entry(target_hashes[i]).or_insert((0, 0));
+                let entry = summary.counts.entry(chunk[i]).or_insert((0, 0));
                 entry.0 = entry.0.saturating_add(seeders);
                 entry.1 = entry.1.saturating_add(leechers);
             }
         }
+        summary.responding_trackers = responding_addrs.len();
         summary
     }
 
@@ -334,6 +340,12 @@ impl BatchScrapeResult {
     /// tracker reported zero seeders and zero leechers for `id`.
     pub fn is_confirmed_zero_swarm(&self, id: &Id20) -> bool {
         self.responding_trackers >= 2 && matches!(self.counts.get(id), Some(&(0, 0)))
+    }
+
+    /// Returns true when at least two trackers responded and every responding
+    /// tracker reported zero seeders for `id` (even if leechers exist).
+    pub fn is_confirmed_zero_seeders(&self, id: &Id20) -> bool {
+        self.responding_trackers >= 2 && matches!(self.counts.get(id), Some(&(0, _)))
     }
 }
 
@@ -549,6 +561,18 @@ mod tests {
             counts,
         };
         assert!(multi_tracker.is_confirmed_zero_swarm(&h1));
+        assert!(multi_tracker.is_confirmed_zero_seeders(&h1));
         assert!(!multi_tracker.is_confirmed_zero_swarm(&h2));
+        assert!(!multi_tracker.is_confirmed_zero_seeders(&h2));
+
+        let leech_only = Id20::new([0x33; 20]);
+        let mut counts2 = HashMap::new();
+        counts2.insert(leech_only, (0, 4));
+        let leech_res = BatchScrapeResult {
+            responding_trackers: 2,
+            counts: counts2,
+        };
+        assert!(!leech_res.is_confirmed_zero_swarm(&leech_only));
+        assert!(leech_res.is_confirmed_zero_seeders(&leech_only));
     }
 }

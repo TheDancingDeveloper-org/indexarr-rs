@@ -61,8 +61,11 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Default timeout for establishing the initial TCP connection to a peer.
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_millis(1500);
 
-/// Default timeout for the BEP 3 + BEP 10 handshake exchange after TCP connect.
-pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(2500);
+/// Default timeout for the 68-byte BEP 3 BitTorrent handshake after TCP connect.
+const DEFAULT_BEP3_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(1200);
+
+/// Default timeout for the BEP 10 extended handshake after BEP 3.
+pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(2000);
 
 /// Number of BEP 9 `ut_metadata` piece requests kept in flight per peer.
 const METADATA_PIPELINE_DEPTH: u32 = 4;
@@ -403,8 +406,9 @@ async fn fetch_inner(
     // Tracker harvest accumulator (BEP 28) — populated as lt_tex messages arrive.
     let mut harvested_trackers: Vec<String> = Vec::new();
 
-    // ─── BEP 3 + BEP 10 handshakes under dedicated handshake timeout ──────
-    let (ut_metadata_id, total_size) = tokio::time::timeout(handshake_timeout, async {
+    // ─── BEP 3 (1.2s) + BEP 10 (2.0s) handshakes ──────────────────────────
+    let bep3_timeout = handshake_timeout.min(DEFAULT_BEP3_HANDSHAKE_TIMEOUT);
+    tokio::time::timeout(bep3_timeout, async {
         let our_handshake = Handshake::new(info_hash, peer_id);
         let mut hs_buf = [0u8; 68];
         let n = our_handshake.serialize_unchecked_len(&mut hs_buf);
@@ -425,8 +429,13 @@ async fn fetch_inner(
             );
             return Err(ResolverError::ExtendedNotSupported);
         }
-        tracing::debug!(?peer_addr, ms = t0.elapsed().as_millis(), "BT handshake ok");
+        Ok(())
+    })
+    .await
+    .map_err(|_| ResolverError::Timeout(bep3_timeout))??;
+    tracing::debug!(?peer_addr, ms = t0.elapsed().as_millis(), "BT handshake ok");
 
+    let (ut_metadata_id, total_size) = tokio::time::timeout(handshake_timeout, async {
         send_extended_handshake(&mut stream).await?;
         recv_extended_handshake(&mut stream, &mut harvested_peers, &mut harvested_trackers).await
     })
