@@ -19,6 +19,9 @@ impl std::fmt::Display for DbBackend {
     }
 }
 
+pub const DEFAULT_RESOLVE_WORKERS: u32 = 128;
+pub const DEFAULT_RESOLVE_TIMEOUT_SECS: f64 = 8.0;
+
 /// All configuration for Indexarr, loaded from INDEXARR_* env vars.
 #[derive(Debug, Clone)]
 pub struct Settings {
@@ -152,8 +155,8 @@ impl Settings {
             peer_refresh_interval: env_u64("INDEXARR_PEER_REFRESH_INTERVAL", 300),
             peer_refresh_batch: env_u32("INDEXARR_PEER_REFRESH_BATCH", 100),
 
-            resolve_workers: env_u32("INDEXARR_RESOLVE_WORKERS", 20),
-            resolve_timeout: env_f64("INDEXARR_RESOLVE_TIMEOUT", 15.0),
+            resolve_workers: env_u32("INDEXARR_RESOLVE_WORKERS", DEFAULT_RESOLVE_WORKERS),
+            resolve_timeout: env_f64("INDEXARR_RESOLVE_TIMEOUT", DEFAULT_RESOLVE_TIMEOUT_SECS),
             resolve_max_attempts: env_u32("INDEXARR_RESOLVE_MAX_ATTEMPTS", 3),
             save_files_threshold: env_u32("INDEXARR_SAVE_FILES_THRESHOLD", 200),
 
@@ -374,4 +377,15 @@ fn env_json_list_or(key: &str, defaults: &[&str]) -> Vec<String> {
         .filter(|v| !v.is_empty())
         .and_then(|v| serde_json::from_str::<Vec<String>>(&v).ok())
         .unwrap_or_else(|| defaults.iter().map(|value| (*value).to_string()).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DEFAULT_RESOLVE_TIMEOUT_SECS, DEFAULT_RESOLVE_WORKERS};
+
+    #[test]
+    fn resolver_defaults_uplifted_for_live_dht_inflow() {
+        assert_eq!(DEFAULT_RESOLVE_WORKERS, 128);
+        assert_eq!(DEFAULT_RESOLVE_TIMEOUT_SECS, 8.0);
+    }
 }
