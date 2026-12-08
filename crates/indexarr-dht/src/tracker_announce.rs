@@ -53,6 +53,8 @@ impl TorrentStatsProvider for ZeroStats {
 
 const QUIESCENCE_AFTER_FIRST_PEER: Duration = Duration::from_millis(350);
 const MAX_DISCOVERED_PEERS: usize = 32;
+const UDP_DNS_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
+const UDP_DNS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
 
 async fn collect_bounded_peers<S>(
     mut stream: S,
@@ -100,6 +102,7 @@ pub struct TrackerDiscovery {
     /// peers ever do for an indexer).
     announce_port: u16,
     trackers: HashSet<Url>,
+    resolved_cache: tokio::sync::RwLock<Option<(std::time::Instant, HashSet<Url>)>>,
 }
 
 impl TrackerDiscovery {
@@ -122,6 +125,7 @@ impl TrackerDiscovery {
             peer_id,
             announce_port,
             trackers,
+            resolved_cache: tokio::sync::RwLock::new(None),
         })
     }
 
@@ -136,6 +140,47 @@ impl TrackerDiscovery {
             .into_iter()
             .filter_map(|s| Url::parse(s.as_ref()).ok())
             .collect();
+        *self.resolved_cache.get_mut() = None;
+    }
+
+    /// Return whether at least one tracker URL is configured.
+    pub fn has_trackers(&self) -> bool {
+        !self.trackers.is_empty()
+    }
+
+    async fn resolved_trackers(&self) -> HashSet<Url> {
+        {
+            let guard = self.resolved_cache.read().await;
+            if let Some((cached_at, cached)) = guard.as_ref()
+                && cached_at.elapsed() < UDP_DNS_CACHE_TTL
+            {
+                return cached.clone();
+            }
+        }
+
+        let mut guard = self.resolved_cache.write().await;
+        if let Some((cached_at, cached)) = guard.as_ref()
+            && cached_at.elapsed() < UDP_DNS_CACHE_TTL
+        {
+            return cached.clone();
+        }
+
+        let resolved: HashSet<Url> =
+            futures::future::join_all(self.trackers.iter().map(resolve_udp_tracker_url))
+                .await
+                .into_iter()
+                .collect();
+        let has_udp_domain = self
+            .trackers
+            .iter()
+            .any(|u| u.scheme() == "udp" && matches!(u.host(), Some(url::Host::Domain(_))));
+        let has_udp_ip = resolved.iter().any(|u| {
+            u.scheme() == "udp" && matches!(u.host(), Some(url::Host::Ipv4(_) | url::Host::Ipv6(_)))
+        });
+        if !has_udp_domain || has_udp_ip {
+            *guard = Some((std::time::Instant::now(), resolved.clone()));
+        }
+        resolved
     }
 
     /// Announce against every configured tracker for `info_hash`, collect
@@ -151,10 +196,11 @@ impl TrackerDiscovery {
             return Vec::new();
         }
 
+        let trackers = self.resolved_trackers().await;
         let stream = TrackerComms::start(
             info_hash,
             self.peer_id,
-            self.trackers.clone(),
+            trackers,
             Box::new(ZeroStats),
             None, // honor the tracker's stated interval (we drop stream before reannounce)
             self.announce_port,
@@ -176,16 +222,54 @@ impl TrackerDiscovery {
     }
 }
 
+/// Resolve `udp://` tracker hostnames once per cache TTL so `TrackerComms`
+/// receives IP-literal URLs and does not flood DNS on every info-hash announce.
+async fn resolve_udp_tracker_url(url: &Url) -> Url {
+    if url.scheme() != "udp" {
+        return url.clone();
+    }
+    let Some(url::Host::Domain(domain)) = url.host() else {
+        return url.clone();
+    };
+    let port = url.port().unwrap_or(80);
+    let Ok(Ok(addrs)) = tokio::time::timeout(
+        UDP_DNS_LOOKUP_TIMEOUT,
+        tokio::net::lookup_host((domain, port)),
+    )
+    .await
+    else {
+        return url.clone();
+    };
+    let mut v4 = None;
+    let mut v6 = None;
+    for addr in addrs {
+        match (v4, v6, addr.ip()) {
+            (None, _, std::net::IpAddr::V4(ip)) => v4 = Some(std::net::IpAddr::V4(ip)),
+            (_, None, std::net::IpAddr::V6(ip)) => v6 = Some(std::net::IpAddr::V6(ip)),
+            _ => {}
+        }
+    }
+    let Some(ip) = v4.or(v6) else {
+        return url.clone();
+    };
+    let mut resolved = url.clone();
+    if resolved.set_ip_host(ip).is_err() {
+        return url.clone();
+    }
+    resolved
+}
+
 /// Convenience alias — most consumers want a shared instance behind `Arc`.
 pub type SharedTrackerDiscovery = Arc<TrackerDiscovery>;
 
 #[cfg(test)]
 mod tests {
-    use super::collect_bounded_peers;
+    use super::{collect_bounded_peers, resolve_udp_tracker_url};
     use futures::StreamExt;
     use futures::stream;
     use std::net::SocketAddr;
     use std::time::{Duration, Instant};
+    use url::Url;
 
     #[tokio::test]
     async fn returns_after_quiescence_instead_of_waiting_full_timeout() {
@@ -228,5 +312,27 @@ mod tests {
         .await;
         assert!(peers.is_empty());
         assert!(started.elapsed() >= Duration::from_millis(30));
+    }
+
+    #[tokio::test]
+    async fn resolve_udp_tracker_url_keeps_http_and_ip_urls_unchanged() {
+        let http_url = Url::parse("http://tracker.openbittorrent.com:80/announce").unwrap();
+        assert_eq!(resolve_udp_tracker_url(&http_url).await, http_url);
+
+        let ip_url = Url::parse("udp://198.51.100.10:6969/announce").unwrap();
+        assert_eq!(resolve_udp_tracker_url(&ip_url).await, ip_url);
+    }
+
+    #[tokio::test]
+    async fn resolve_udp_tracker_url_rewrites_localhost_udp_to_ip() {
+        let local_url = Url::parse("udp://localhost:6969/announce").unwrap();
+        let resolved = resolve_udp_tracker_url(&local_url).await;
+        assert_eq!(resolved.scheme(), "udp");
+        assert_eq!(resolved.port(), Some(6969));
+        assert_eq!(resolved.path(), "/announce");
+        assert!(matches!(
+            resolved.host(),
+            Some(url::Host::Ipv4(_) | url::Host::Ipv6(_))
+        ));
     }
 }

@@ -49,6 +49,7 @@ const PRIORITY_UPLOAD_DENOMINATOR: usize = 4;
 const TRACKER_DISCOVERY_TIMEOUT: Duration = Duration::from_millis(1500);
 const MAX_CLAIM_BATCH: usize = 64;
 const OUTAGE_MIN_BATCH_SIZE: usize = 16;
+const OUTAGE_TRACKER_PROBE_COUNT: usize = 8;
 const OUTAGE_INITIAL_BACKOFF_SECS: u64 = 2;
 const OUTAGE_BACKOFF_BASE_SECS: u64 = 10;
 const OUTAGE_BACKOFF_MAX_SECS: u64 = 30;
@@ -152,6 +153,7 @@ impl MetadataResolver {
         let producer_pool = self.pool.clone();
         let producer_engine = self.engine.clone();
         let producer_shared = self.shared.clone();
+        let producer_tracker = self.tracker_discovery.clone();
         let producer_cancel = self.cancel.clone();
         let claim_limit = claim_batch_limit(self.workers);
         let producer_handle = tokio::spawn(async move {
@@ -178,18 +180,30 @@ impl MetadataResolver {
                     ) => result,
                 };
                 if is_suspected_network_outage(batch.len(), discovered.len()) {
-                    consecutive_outages = consecutive_outages.saturating_add(1);
-                    let backoff = outage_backoff_secs(consecutive_outages);
-                    release_claimed_batch(&producer_pool, &hash_strings, backoff as i64).await;
-                    tracing::warn!(
-                        batch_size = batch.len(),
-                        consecutive_outages,
-                        backoff_secs = backoff,
-                        "DHT returned zero peers for entire batch; released claims without marking no_peers (suspected network/VPN outage)"
-                    );
-                    tokio::select! {
+                    let probed_trackers = tokio::select! {
                         () = producer_cancel.cancelled() => break,
-                        () = tokio::time::sleep(Duration::from_secs(backoff)) => continue,
+                        probed = probe_tracker_peers(
+                            &producer_tracker,
+                            &hash_strings,
+                            &discovered,
+                            OUTAGE_TRACKER_PROBE_COUNT,
+                        ) => probed,
+                    };
+                    if is_suspected_network_outage(batch.len(), discovered.len()) {
+                        consecutive_outages = consecutive_outages.saturating_add(1);
+                        let backoff = outage_backoff_secs(consecutive_outages);
+                        release_claimed_batch(&producer_pool, &hash_strings, backoff as i64).await;
+                        tracing::warn!(
+                            batch_size = batch.len(),
+                            probed_trackers,
+                            consecutive_outages,
+                            backoff_secs = backoff,
+                            "DHT and tracker probe returned zero peers for entire batch; released claims without marking no_peers (suspected network/VPN outage)"
+                        );
+                        tokio::select! {
+                            () = producer_cancel.cancelled() => break,
+                            () = tokio::time::sleep(Duration::from_secs(backoff)) => continue,
+                        }
                     }
                 }
                 consecutive_outages = 0;
@@ -498,6 +512,49 @@ async fn discover_and_merge_peers(
     }
 
     discovered
+}
+
+/// Probe up to `limit` hashes against configured public trackers when DHT +
+/// cache returned zero peers for an entire batch, short-circuiting as soon as
+/// any hash yields peers so healthy-network batches aren't falsely stalled.
+async fn probe_tracker_peers(
+    tracker_discovery: &SharedTrackerDiscovery,
+    hash_strings: &[String],
+    discovered: &dashmap::DashMap<String, Vec<SocketAddr>>,
+    limit: usize,
+) -> usize {
+    use futures::stream::{self, StreamExt as FuturesStreamExt};
+
+    if !tracker_discovery.has_trackers() || limit == 0 {
+        return 0;
+    }
+
+    let targets: Vec<(String, Id20)> = hash_strings
+        .iter()
+        .filter_map(|hash| Id20::from_str(hash).ok().map(|id20| (hash.clone(), id20)))
+        .take(limit)
+        .collect();
+    let probe_count = targets.len();
+    if probe_count == 0 {
+        return 0;
+    }
+
+    let mut stream = stream::iter(targets.into_iter().map(|(hash, id20)| async move {
+        let peers = tracker_discovery
+            .discover_peers(id20, TRACKER_DISCOVERY_TIMEOUT)
+            .await;
+        (hash, peers)
+    }))
+    .buffer_unordered(probe_count);
+
+    while let Some((hash, peers)) = stream.next().await {
+        if !peers.is_empty() {
+            discovered.insert(hash, peers);
+            break;
+        }
+    }
+
+    probe_count
 }
 
 /// Release a claimed batch without consuming retry budget when a network/VPN outage is suspected.
