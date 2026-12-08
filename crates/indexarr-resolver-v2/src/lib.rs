@@ -59,7 +59,7 @@ use tokio::{
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Default timeout for establishing the initial TCP connection to a peer.
-pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_millis(2500);
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_millis(1500);
 
 /// Default timeout for the BEP 3 + BEP 10 handshake exchange after TCP connect.
 pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(2500);
@@ -145,6 +145,10 @@ pub struct FetchedMetadata {
     pub harvested_trackers: Vec<String>,
     /// Failures completed by other raced peers before this peer succeeded.
     pub prior_peer_failures: PeerFailureSummary,
+    /// Peer address that delivered the metadata.
+    pub winning_peer: Option<SocketAddr>,
+    /// Peer addresses that failed TCP connect or timed out before completion.
+    pub failed_peers: Vec<SocketAddr>,
 }
 
 /// Failure categories observed while racing peers for one info-hash.
@@ -198,6 +202,7 @@ impl PeerFailureSummary {
 pub struct FetchPeersError {
     pub last: ResolverError,
     pub summary: PeerFailureSummary,
+    pub failed_peers: Vec<SocketAddr>,
 }
 
 /// Generate a fresh peer_id with the standard rtbit-style prefix.
@@ -243,6 +248,7 @@ pub async fn fetch_from_peers(
                 "no peers to try",
             )),
             summary: PeerFailureSummary::default(),
+            failed_peers: Vec::new(),
         });
     }
 
@@ -274,15 +280,21 @@ pub async fn fetch_from_peers(
 
     let mut summary = PeerFailureSummary::default();
     let mut last_err: Option<ResolverError> = None;
+    let mut failed_peers: Vec<SocketAddr> = Vec::new();
 
     while let Some((peer, result)) = in_flight.next().await {
         match result {
             Ok(mut meta) => {
                 meta.prior_peer_failures = summary;
+                meta.winning_peer = Some(peer);
+                meta.failed_peers = failed_peers;
                 return Ok(meta);
             }
             Err(e) => {
                 summary.record(&e);
+                if matches!(e, ResolverError::Connect(_) | ResolverError::Timeout(_)) {
+                    failed_peers.push(peer);
+                }
                 tracing::debug!(?peer, ?info_hash, error = %e, "BEP9 peer failed");
                 last_err = Some(e);
             }
@@ -307,6 +319,7 @@ pub async fn fetch_from_peers(
     Err(FetchPeersError {
         last: last_err.unwrap_or(ResolverError::UnexpectedEof),
         summary,
+        failed_peers,
     })
 }
 
@@ -508,6 +521,8 @@ async fn fetch_inner(
         harvested_peers,
         harvested_trackers,
         prior_peer_failures: PeerFailureSummary::default(),
+        winning_peer: None,
+        failed_peers: Vec::new(),
     })
 }
 
