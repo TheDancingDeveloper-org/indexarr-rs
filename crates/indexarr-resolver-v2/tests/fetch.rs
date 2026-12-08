@@ -376,3 +376,42 @@ async fn fetch_connect_refused() {
         .unwrap_err();
     assert!(matches!(err, ResolverError::Connect(_)));
 }
+
+#[tokio::test]
+async fn fetch_silent_handshake_fails_at_handshake_timeout() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let _silent = tokio::spawn(async move {
+        let (_sock, _) = listener.accept().await.unwrap();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    });
+
+    let (info_hash, _) = make_metadata(4096);
+    let cfg = FetchConfig {
+        connect_timeout: Duration::from_secs(2),
+        handshake_timeout: Duration::from_millis(150),
+        timeout: Duration::from_secs(5),
+        max_metadata_size: MAX_METADATA_SIZE,
+    };
+    let started = std::time::Instant::now();
+    let err = fetch_from_peer(info_hash, addr, random_peer_id(), cfg)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ResolverError::Timeout(_)));
+    assert!(started.elapsed() < Duration::from_secs(1));
+}
+
+#[tokio::test]
+async fn fetch_pipelined_large_multi_piece_metadata() {
+    // 180_000 bytes -> 12 BEP 9 pieces (exercising multi-window pipelining).
+    let (info_hash, metadata) = make_metadata(180_000);
+    let (handle, addr) = spawn_mock(info_hash, metadata.clone(), MockPeerOpts::default()).await;
+
+    let fetched = fetch_from_peer(info_hash, addr, random_peer_id(), FetchConfig::default())
+        .await
+        .expect("pipelined multi-piece fetch ok");
+    assert_eq!(fetched.bytes.len(), 180_000);
+    assert_eq!(fetched.bytes, metadata);
+
+    handle.abort();
+}
