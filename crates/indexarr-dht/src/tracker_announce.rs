@@ -11,7 +11,7 @@
 //! a stream of peer `SocketAddr`s and handles HTTP/UDP transport, retries,
 //! and per-tracker `interval` honoring internally.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -53,6 +53,11 @@ impl TorrentStatsProvider for ZeroStats {
 
 const QUIESCENCE_AFTER_FIRST_PEER: Duration = Duration::from_millis(350);
 const MAX_DISCOVERED_PEERS: usize = 32;
+const UDP_DNS_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
+const UDP_DNS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
+const BEP15_PROTOCOL_ID: i64 = 0x417_2710_1980;
+const BEP15_CONN_TTL: Duration = Duration::from_secs(50);
+const BEP15_MAX_SCRAPE_HASHES: usize = 74;
 
 async fn collect_bounded_peers<S>(
     mut stream: S,
@@ -100,6 +105,8 @@ pub struct TrackerDiscovery {
     /// peers ever do for an indexer).
     announce_port: u16,
     trackers: HashSet<Url>,
+    resolved_cache: tokio::sync::RwLock<Option<(std::time::Instant, HashSet<Url>)>>,
+    scrape_conns: tokio::sync::RwLock<HashMap<SocketAddr, (std::time::Instant, i64)>>,
 }
 
 impl TrackerDiscovery {
@@ -122,6 +129,8 @@ impl TrackerDiscovery {
             peer_id,
             announce_port,
             trackers,
+            resolved_cache: tokio::sync::RwLock::new(None),
+            scrape_conns: tokio::sync::RwLock::new(HashMap::new()),
         })
     }
 
@@ -136,6 +145,148 @@ impl TrackerDiscovery {
             .into_iter()
             .filter_map(|s| Url::parse(s.as_ref()).ok())
             .collect();
+        *self.resolved_cache.get_mut() = None;
+        self.scrape_conns.get_mut().clear();
+    }
+
+    /// Return whether at least one tracker URL is configured.
+    pub fn has_trackers(&self) -> bool {
+        !self.trackers.is_empty()
+    }
+
+    async fn resolved_trackers(&self) -> HashSet<Url> {
+        {
+            let guard = self.resolved_cache.read().await;
+            if let Some((cached_at, cached)) = guard.as_ref()
+                && cached_at.elapsed() < UDP_DNS_CACHE_TTL
+            {
+                return cached.clone();
+            }
+        }
+
+        let mut guard = self.resolved_cache.write().await;
+        if let Some((cached_at, cached)) = guard.as_ref()
+            && cached_at.elapsed() < UDP_DNS_CACHE_TTL
+        {
+            return cached.clone();
+        }
+
+        let resolved: HashSet<Url> =
+            futures::future::join_all(self.trackers.iter().map(resolve_udp_tracker_url))
+                .await
+                .into_iter()
+                .flatten()
+                .collect();
+        let has_udp_domain = self
+            .trackers
+            .iter()
+            .any(|u| u.scheme() == "udp" && matches!(u.host(), Some(url::Host::Domain(_))));
+        let has_udp_ip = resolved.iter().any(|u| {
+            u.scheme() == "udp" && matches!(u.host(), Some(url::Host::Ipv4(_) | url::Host::Ipv6(_)))
+        });
+        if !has_udp_domain || has_udp_ip {
+            *guard = Some((std::time::Instant::now(), resolved.clone()));
+            return resolved;
+        }
+        self.trackers.clone()
+    }
+
+    async fn resolved_udp_addrs(&self) -> Vec<SocketAddr> {
+        self.resolved_trackers()
+            .await
+            .into_iter()
+            .filter(|u| u.scheme() == "udp")
+            .filter_map(|u| {
+                let port = u.port()?;
+                match u.host()? {
+                    url::Host::Ipv4(ip) => Some(SocketAddr::from((ip, port))),
+                    url::Host::Ipv6(ip) => Some(SocketAddr::from((ip, port))),
+                    url::Host::Domain(_) => None,
+                }
+            })
+            .collect()
+    }
+
+    /// Batch-scrape info-hashes in chunks of up to 74 per BEP 15 UDP packet
+    /// across all resolved trackers, returning aggregate `(seeders, leechers)`.
+    pub async fn batch_scrape(&self, info_hashes: &[Id20], timeout: Duration) -> BatchScrapeResult {
+        if self.trackers.is_empty() || info_hashes.is_empty() {
+            return BatchScrapeResult::default();
+        }
+        let addrs = self.resolved_udp_addrs().await;
+        if addrs.is_empty() {
+            return BatchScrapeResult::default();
+        }
+
+        let futs = addrs.into_iter().flat_map(|addr| {
+            info_hashes
+                .chunks(BEP15_MAX_SCRAPE_HASHES)
+                .map(move |chunk| async move {
+                    self.scrape_single_tracker(addr, chunk, timeout)
+                        .await
+                        .map(|res| (addr, chunk, res))
+                })
+        });
+        let results = futures::future::join_all(futs).await;
+
+        let mut responding_addrs = HashSet::new();
+        let mut summary = BatchScrapeResult::default();
+        for (addr, chunk, res) in results.into_iter().flatten() {
+            responding_addrs.insert(addr);
+            for (i, (seeders, leechers)) in res.into_iter().enumerate() {
+                let entry = summary.counts.entry(chunk[i]).or_insert((0, 0));
+                entry.0 = entry.0.saturating_add(seeders);
+                entry.1 = entry.1.saturating_add(leechers);
+            }
+        }
+        summary.responding_trackers = responding_addrs.len();
+        summary
+    }
+
+    async fn scrape_single_tracker(
+        &self,
+        addr: SocketAddr,
+        hashes: &[Id20],
+        timeout: Duration,
+    ) -> Option<Vec<(u32, u32)>> {
+        tokio::time::timeout(timeout, async {
+            let bind_addr = if addr.is_ipv6() {
+                "[::]:0"
+            } else {
+                "0.0.0.0:0"
+            };
+            let sock = tokio::net::UdpSocket::bind(bind_addr).await.ok()?;
+            sock.connect(addr).await.ok()?;
+
+            let cached_conn = {
+                let guard = self.scrape_conns.read().await;
+                guard
+                    .get(&addr)
+                    .and_then(|(ts, cid)| (ts.elapsed() < BEP15_CONN_TTL).then_some(*cid))
+            };
+
+            let conn_id = match cached_conn {
+                Some(cid) => cid,
+                None => {
+                    let cid = bep15_connect(&sock).await?;
+                    self.scrape_conns
+                        .write()
+                        .await
+                        .insert(addr, (std::time::Instant::now(), cid));
+                    cid
+                }
+            };
+
+            let tid: u32 = rand::random();
+            let req = encode_bep15_scrape_request(conn_id, tid, hashes);
+            sock.send(&req).await.ok()?;
+            let mut buf = vec![0u8; 8 + hashes.len() * 12 + 64];
+            let n = sock.recv(&mut buf).await.ok()?;
+            parse_bep15_scrape_response(&buf[..n], tid, hashes.len())
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
     /// Announce against every configured tracker for `info_hash`, collect
@@ -151,10 +302,11 @@ impl TrackerDiscovery {
             return Vec::new();
         }
 
+        let trackers = self.resolved_trackers().await;
         let stream = TrackerComms::start(
             info_hash,
             self.peer_id,
-            self.trackers.clone(),
+            trackers,
             Box::new(ZeroStats),
             None, // honor the tracker's stated interval (we drop stream before reannounce)
             self.announce_port,
@@ -176,16 +328,137 @@ impl TrackerDiscovery {
     }
 }
 
+/// Aggregate BEP 15 UDP scrape counts across all responding trackers for a batch.
+#[derive(Debug, Default, Clone)]
+pub struct BatchScrapeResult {
+    pub responding_trackers: usize,
+    pub counts: HashMap<Id20, (u32, u32)>,
+}
+
+impl BatchScrapeResult {
+    /// Returns true when at least two trackers responded and every responding
+    /// tracker reported zero seeders and zero leechers for `id`.
+    pub fn is_confirmed_zero_swarm(&self, id: &Id20) -> bool {
+        self.responding_trackers >= 2 && matches!(self.counts.get(id), Some(&(0, 0)))
+    }
+
+    /// Returns true when at least two trackers responded and every responding
+    /// tracker reported zero seeders for `id` (even if leechers exist).
+    pub fn is_confirmed_zero_seeders(&self, id: &Id20) -> bool {
+        self.responding_trackers >= 2 && matches!(self.counts.get(id), Some(&(0, _)))
+    }
+}
+
+async fn bep15_connect(sock: &tokio::net::UdpSocket) -> Option<i64> {
+    let tid: u32 = rand::random();
+    let mut req = [0u8; 16];
+    req[0..8].copy_from_slice(&BEP15_PROTOCOL_ID.to_be_bytes());
+    req[8..12].copy_from_slice(&0u32.to_be_bytes());
+    req[12..16].copy_from_slice(&tid.to_be_bytes());
+    sock.send(&req).await.ok()?;
+    let mut resp = [0u8; 32];
+    let n = sock.recv(&mut resp).await.ok()?;
+    if n < 16 {
+        return None;
+    }
+    let action = u32::from_be_bytes(resp[0..4].try_into().ok()?);
+    let rtid = u32::from_be_bytes(resp[4..8].try_into().ok()?);
+    if action != 0 || rtid != tid {
+        return None;
+    }
+    Some(i64::from_be_bytes(resp[8..16].try_into().ok()?))
+}
+
+fn encode_bep15_scrape_request(conn_id: i64, tid: u32, hashes: &[Id20]) -> Vec<u8> {
+    let mut req = Vec::with_capacity(16 + hashes.len() * 20);
+    req.extend_from_slice(&conn_id.to_be_bytes());
+    req.extend_from_slice(&2u32.to_be_bytes());
+    req.extend_from_slice(&tid.to_be_bytes());
+    for h in hashes {
+        req.extend_from_slice(&h.0);
+    }
+    req
+}
+
+fn parse_bep15_scrape_response(
+    resp: &[u8],
+    expected_tid: u32,
+    count: usize,
+) -> Option<Vec<(u32, u32)>> {
+    if resp.len() < 8 {
+        return None;
+    }
+    let action = u32::from_be_bytes(resp[0..4].try_into().ok()?);
+    let rtid = u32::from_be_bytes(resp[4..8].try_into().ok()?);
+    if action != 2 || rtid != expected_tid {
+        return None;
+    }
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let off = 8 + i * 12;
+        if off + 12 > resp.len() {
+            break;
+        }
+        let seeders = u32::from_be_bytes(resp[off..off + 4].try_into().ok()?);
+        let leechers = u32::from_be_bytes(resp[off + 8..off + 12].try_into().ok()?);
+        out.push((seeders, leechers));
+    }
+    Some(out)
+}
+
+/// Resolve `udp://` tracker hostnames once per cache TTL so `TrackerComms`
+/// receives IP-literal URLs and does not flood DNS on every info-hash announce.
+/// Dead domains that fail DNS return `None` so they are dropped until cache
+/// expiry rather than re-triggering NXDOMAIN/timeout floods on every query.
+async fn resolve_udp_tracker_url(url: &Url) -> Option<Url> {
+    if url.scheme() != "udp" {
+        return Some(url.clone());
+    }
+    let Some(url::Host::Domain(domain)) = url.host() else {
+        return Some(url.clone());
+    };
+    let port = url.port().unwrap_or(80);
+    let Ok(Ok(addrs)) = tokio::time::timeout(
+        UDP_DNS_LOOKUP_TIMEOUT,
+        tokio::net::lookup_host((domain, port)),
+    )
+    .await
+    else {
+        return None;
+    };
+    let mut v4 = None;
+    let mut v6 = None;
+    for addr in addrs {
+        match (v4, v6, addr.ip()) {
+            (None, _, std::net::IpAddr::V4(ip)) => v4 = Some(std::net::IpAddr::V4(ip)),
+            (_, None, std::net::IpAddr::V6(ip)) => v6 = Some(std::net::IpAddr::V6(ip)),
+            _ => {}
+        }
+    }
+    let ip = v4.or(v6)?;
+    let mut resolved = url.clone();
+    if resolved.set_ip_host(ip).is_err() {
+        return None;
+    }
+    Some(resolved)
+}
+
 /// Convenience alias — most consumers want a shared instance behind `Arc`.
 pub type SharedTrackerDiscovery = Arc<TrackerDiscovery>;
 
 #[cfg(test)]
 mod tests {
-    use super::collect_bounded_peers;
+    use super::{
+        BatchScrapeResult, collect_bounded_peers, encode_bep15_scrape_request,
+        parse_bep15_scrape_response, resolve_udp_tracker_url,
+    };
     use futures::StreamExt;
     use futures::stream;
+    use librtbit_core::hash_id::Id20;
+    use std::collections::HashMap;
     use std::net::SocketAddr;
     use std::time::{Duration, Instant};
+    use url::Url;
 
     #[tokio::test]
     async fn returns_after_quiescence_instead_of_waiting_full_timeout() {
@@ -228,5 +501,78 @@ mod tests {
         .await;
         assert!(peers.is_empty());
         assert!(started.elapsed() >= Duration::from_millis(30));
+    }
+
+    #[tokio::test]
+    async fn resolve_udp_tracker_url_keeps_http_and_ip_urls_unchanged() {
+        let http_url = Url::parse("http://tracker.openbittorrent.com:80/announce").unwrap();
+        assert_eq!(resolve_udp_tracker_url(&http_url).await, Some(http_url));
+
+        let ip_url = Url::parse("udp://198.51.100.10:6969/announce").unwrap();
+        assert_eq!(resolve_udp_tracker_url(&ip_url).await, Some(ip_url));
+    }
+
+    #[tokio::test]
+    async fn resolve_udp_tracker_url_rewrites_localhost_udp_to_ip() {
+        let local_url = Url::parse("udp://localhost:6969/announce").unwrap();
+        let resolved = resolve_udp_tracker_url(&local_url).await.unwrap();
+        assert_eq!(resolved.scheme(), "udp");
+        assert_eq!(resolved.port(), Some(6969));
+        assert_eq!(resolved.path(), "/announce");
+        assert!(matches!(
+            resolved.host(),
+            Some(url::Host::Ipv4(_) | url::Host::Ipv6(_))
+        ));
+    }
+
+    #[test]
+    fn bep15_scrape_encode_decode_and_zero_swarm_check() {
+        let h1 = Id20::new([0x11; 20]);
+        let h2 = Id20::new([0x22; 20]);
+        let req = encode_bep15_scrape_request(12345, 99, &[h1, h2]);
+        assert_eq!(req.len(), 16 + 40);
+        assert_eq!(i64::from_be_bytes(req[0..8].try_into().unwrap()), 12345);
+        assert_eq!(u32::from_be_bytes(req[8..12].try_into().unwrap()), 2);
+        assert_eq!(u32::from_be_bytes(req[12..16].try_into().unwrap()), 99);
+
+        let mut resp = Vec::new();
+        resp.extend_from_slice(&2u32.to_be_bytes());
+        resp.extend_from_slice(&99u32.to_be_bytes());
+        resp.extend_from_slice(&0u32.to_be_bytes()); // h1 seeders
+        resp.extend_from_slice(&5u32.to_be_bytes()); // h1 completed
+        resp.extend_from_slice(&0u32.to_be_bytes()); // h1 leechers
+        resp.extend_from_slice(&3u32.to_be_bytes()); // h2 seeders
+        resp.extend_from_slice(&10u32.to_be_bytes());
+        resp.extend_from_slice(&2u32.to_be_bytes()); // h2 leechers
+        let parsed = parse_bep15_scrape_response(&resp, 99, 2).unwrap();
+        assert_eq!(parsed, vec![(0, 0), (3, 2)]);
+
+        let mut counts = HashMap::new();
+        counts.insert(h1, (0, 0));
+        counts.insert(h2, (3, 2));
+        let single_tracker = BatchScrapeResult {
+            responding_trackers: 1,
+            counts: counts.clone(),
+        };
+        assert!(!single_tracker.is_confirmed_zero_swarm(&h1));
+
+        let multi_tracker = BatchScrapeResult {
+            responding_trackers: 2,
+            counts,
+        };
+        assert!(multi_tracker.is_confirmed_zero_swarm(&h1));
+        assert!(multi_tracker.is_confirmed_zero_seeders(&h1));
+        assert!(!multi_tracker.is_confirmed_zero_swarm(&h2));
+        assert!(!multi_tracker.is_confirmed_zero_seeders(&h2));
+
+        let leech_only = Id20::new([0x33; 20]);
+        let mut counts2 = HashMap::new();
+        counts2.insert(leech_only, (0, 4));
+        let leech_res = BatchScrapeResult {
+            responding_trackers: 2,
+            counts: counts2,
+        };
+        assert!(!leech_res.is_confirmed_zero_swarm(&leech_only));
+        assert!(leech_res.is_confirmed_zero_seeders(&leech_only));
     }
 }

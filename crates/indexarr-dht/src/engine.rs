@@ -110,7 +110,7 @@ impl DhtEngine {
         }
 
         let instance_count = self.instances.len();
-        let max_concurrent = (instance_count * 32).max(16);
+        let max_concurrent = (instance_count * 64).max(64);
         let mut lookups = Vec::with_capacity(info_hashes.len());
 
         for (i, hash_hex) in info_hashes.iter().enumerate() {
@@ -136,18 +136,27 @@ impl DhtEngine {
             lookups.push(async move {
                 let mut stream = dht.get_peers(id, None);
                 let mut peers = Vec::new();
-                let timeout = tokio::time::sleep(std::time::Duration::from_secs(2));
-                tokio::pin!(timeout);
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(1500);
+                let quiescence = std::time::Duration::from_millis(400);
                 loop {
-                    tokio::select! {
-                        peer = tokio_stream::StreamExt::next(&mut stream) => match peer {
-                            Some(addr) => {
-                                peers.push(addr);
-                                if peers.len() >= 15 { break; }
+                    let wait_until = if peers.is_empty() {
+                        deadline
+                    } else {
+                        (tokio::time::Instant::now() + quiescence).min(deadline)
+                    };
+                    match tokio::time::timeout_at(
+                        wait_until,
+                        tokio_stream::StreamExt::next(&mut stream),
+                    )
+                    .await
+                    {
+                        Ok(Some(addr)) => {
+                            peers.push(addr);
+                            if peers.len() >= 8 {
+                                break;
                             }
-                            None => break,
-                        },
-                        () = &mut timeout => break,
+                        }
+                        Ok(None) | Err(_) => break,
                     }
                 }
                 (hash_hex, peers)

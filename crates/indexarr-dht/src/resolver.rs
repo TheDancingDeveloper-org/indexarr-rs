@@ -47,7 +47,35 @@ const NEW_BEP51_DENOMINATOR: usize = 2;
 const PRIORITY_UPLOAD_NUMERATOR: usize = 1;
 const PRIORITY_UPLOAD_DENOMINATOR: usize = 4;
 const TRACKER_DISCOVERY_TIMEOUT: Duration = Duration::from_millis(1500);
+const BATCH_SCRAPE_TIMEOUT: Duration = Duration::from_millis(900);
 const MAX_CLAIM_BATCH: usize = 128;
+const MAX_PEERS_PER_HASH: usize = 12;
+const SKIP_TRACKER_FALLBACK_DHT_PEERS: usize = 8;
+const BAD_PEER_MAX_ENTRIES: usize = 16_384;
+const BAD_PEER_TTL: Duration = Duration::from_secs(600);
+const BAD_PEER_THRESHOLD: u8 = 3;
+const OUTAGE_MIN_BATCH_SIZE: usize = 16;
+const OUTAGE_TRACKER_PROBE_COUNT: usize = 8;
+const OUTAGE_INITIAL_BACKOFF_SECS: u64 = 2;
+const OUTAGE_BACKOFF_BASE_SECS: u64 = 10;
+const OUTAGE_BACKOFF_MAX_SECS: u64 = 30;
+
+fn claim_batch_limit(workers: usize) -> usize {
+    workers.clamp(1, MAX_CLAIM_BATCH)
+}
+
+fn is_suspected_network_outage(batch_len: usize, discovered_hashes: usize) -> bool {
+    batch_len >= OUTAGE_MIN_BATCH_SIZE && discovered_hashes == 0
+}
+
+fn outage_backoff_secs(consecutive_outages: u32) -> u64 {
+    match consecutive_outages {
+        0 | 1 => OUTAGE_INITIAL_BACKOFF_SECS,
+        2 => OUTAGE_BACKOFF_BASE_SECS,
+        3 => OUTAGE_BACKOFF_BASE_SECS * 2,
+        _ => OUTAGE_BACKOFF_MAX_SECS,
+    }
+}
 
 type FetchSuccess = (
     ResolvedMeta,
@@ -55,6 +83,71 @@ type FetchSuccess = (
     Vec<String>,
     PeerFailureSummary,
 );
+
+/// Bounded in-memory negative cache for `IP:port` peers that repeatedly fail
+/// TCP connect or time out, pushing them behind fresh peers in Wave 1.
+#[derive(Default)]
+struct BadPeerCache {
+    entries: dashmap::DashMap<SocketAddr, (u8, Instant)>,
+}
+
+impl BadPeerCache {
+    fn record_failures(&self, addrs: &[SocketAddr]) {
+        if addrs.is_empty() {
+            return;
+        }
+        if self.entries.len() >= BAD_PEER_MAX_ENTRIES {
+            self.entries
+                .retain(|_, (_, ts)| ts.elapsed() < BAD_PEER_TTL);
+            if self.entries.len() >= BAD_PEER_MAX_ENTRIES {
+                self.entries.clear();
+            }
+        }
+        let now = Instant::now();
+        for &addr in addrs {
+            self.entries
+                .entry(addr)
+                .and_modify(|(count, ts)| {
+                    if ts.elapsed() >= BAD_PEER_TTL {
+                        *count = 1;
+                    } else {
+                        *count = count.saturating_add(1);
+                    }
+                    *ts = now;
+                })
+                .or_insert((1, now));
+        }
+    }
+
+    fn record_success(&self, addr: SocketAddr) {
+        self.entries.remove(&addr);
+    }
+
+    fn prioritize_and_cap(&self, peers: &[SocketAddr]) -> Vec<SocketAddr> {
+        if peers.is_empty() {
+            return Vec::new();
+        }
+        let mut fresh = Vec::with_capacity(peers.len().min(MAX_PEERS_PER_HASH));
+        let mut bad = Vec::new();
+        for &addr in peers {
+            let is_bad = self.entries.get(&addr).is_some_and(|e| {
+                e.value().1.elapsed() < BAD_PEER_TTL && e.value().0 >= BAD_PEER_THRESHOLD
+            });
+            if is_bad {
+                bad.push(addr);
+            } else {
+                fresh.push(addr);
+            }
+        }
+        if fresh.len() >= 4 {
+            fresh.truncate(MAX_PEERS_PER_HASH);
+            return fresh;
+        }
+        let needed = 4usize.saturating_sub(fresh.len());
+        fresh.extend(bad.into_iter().take(needed));
+        fresh
+    }
+}
 
 impl MetadataResolver {
     #[expect(
@@ -126,53 +219,103 @@ impl MetadataResolver {
         let mut last_stats = Instant::now();
         let mut last_event_prune = Instant::now();
         let semaphore = Arc::new(tokio::sync::Semaphore::new(self.workers));
+        let bad_peers = Arc::new(BadPeerCache::default());
 
-        loop {
-            if self.cancel.is_cancelled() {
-                break;
-            }
-
-            // Get unresolved hashes to work on
-            let claim_limit = (self.workers * 2).clamp(1, MAX_CLAIM_BATCH);
-            let batch = self.claim_unresolved_batch(claim_limit).await;
-
-            if batch.is_empty() {
-                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
-                continue;
-            }
-
-            // Discover peers for the batch via DHT
-            let hash_strings: Vec<String> = batch.iter().map(|job| job.info_hash.clone()).collect();
-            let discovered = self.engine.discover_peers(&hash_strings).await;
-
-            // Merge cached peers (including ut_pex hits) with DHT results.
-            for hash in &hash_strings {
-                let cached = self.shared.get_peers(hash);
-                if cached.is_empty() {
-                    continue;
+        let (batch_tx, mut batch_rx) = tokio::sync::mpsc::channel(2);
+        let producer_pool = self.pool.clone();
+        let producer_engine = self.engine.clone();
+        let producer_shared = self.shared.clone();
+        let producer_tracker = self.tracker_discovery.clone();
+        let producer_cancel = self.cancel.clone();
+        let claim_limit = claim_batch_limit(self.workers);
+        let producer_handle = tokio::spawn(async move {
+            let mut consecutive_outages = 0u32;
+            loop {
+                if producer_cancel.is_cancelled() {
+                    break;
                 }
-                let cached_addrs: Vec<SocketAddr> = cached
+                let batch = claim_unresolved_batch(&producer_pool, claim_limit).await;
+                if batch.is_empty() {
+                    tokio::select! {
+                        () = producer_cancel.cancelled() => break,
+                        () = tokio::time::sleep(Duration::from_secs(10)) => continue,
+                    }
+                }
+                let hash_strings: Vec<String> =
+                    batch.iter().map(|job| job.info_hash.clone()).collect();
+                let dht_hashes: Vec<String> = batch
                     .iter()
-                    .filter_map(|(ip, port)| format!("{ip}:{port}").parse().ok())
+                    .filter(|job| job.attempt <= 1 || job.source != "bep51")
+                    .map(|job| job.info_hash.clone())
                     .collect();
-                if cached_addrs.is_empty() {
-                    continue;
-                }
-                match discovered.get_mut(hash) {
-                    Some(mut existing) => {
-                        let mut seen: std::collections::HashSet<SocketAddr> =
-                            existing.iter().copied().collect();
-                        for addr in cached_addrs {
-                            if seen.insert(addr) {
-                                existing.push(addr);
-                            }
+                let scrape_ids: Vec<Id20> = hash_strings
+                    .iter()
+                    .filter_map(|h| Id20::from_str(h).ok())
+                    .collect();
+                let (discovered, scrape) = tokio::select! {
+                    () = producer_cancel.cancelled() => break,
+                    res = async {
+                        tokio::join!(
+                            discover_and_merge_peers(
+                                &producer_engine,
+                                &producer_shared,
+                                &dht_hashes,
+                                &hash_strings,
+                            ),
+                            producer_tracker.batch_scrape(&scrape_ids, BATCH_SCRAPE_TIMEOUT),
+                        )
+                    } => res,
+                };
+                if is_suspected_network_outage(batch.len(), discovered.len())
+                    && scrape.responding_trackers == 0
+                {
+                    let probed_trackers = tokio::select! {
+                        () = producer_cancel.cancelled() => break,
+                        probed = probe_tracker_peers(
+                            &producer_tracker,
+                            &hash_strings,
+                            &discovered,
+                            OUTAGE_TRACKER_PROBE_COUNT,
+                        ) => probed,
+                    };
+                    if is_suspected_network_outage(batch.len(), discovered.len()) {
+                        consecutive_outages = consecutive_outages.saturating_add(1);
+                        let backoff = outage_backoff_secs(consecutive_outages);
+                        release_claimed_batch(&producer_pool, &hash_strings, backoff as i64).await;
+                        tracing::warn!(
+                            batch_size = batch.len(),
+                            probed_trackers,
+                            consecutive_outages,
+                            backoff_secs = backoff,
+                            "DHT and tracker probe returned zero peers for entire batch; released claims without marking no_peers (suspected network/VPN outage)"
+                        );
+                        tokio::select! {
+                            () = producer_cancel.cancelled() => break,
+                            () = tokio::time::sleep(Duration::from_secs(backoff)) => continue,
                         }
                     }
-                    None => {
-                        discovered.insert(hash.clone(), cached_addrs);
+                }
+                consecutive_outages = 0;
+                tokio::select! {
+                    () = producer_cancel.cancelled() => break,
+                    sent = batch_tx.send((batch, discovered, scrape)) => {
+                        if sent.is_err() {
+                            break;
+                        }
                     }
                 }
             }
+        });
+
+        loop {
+            let (batch, discovered, scrape) = tokio::select! {
+                () = self.cancel.cancelled() => break,
+                next = batch_rx.recv() => match next {
+                    Some(item) => item,
+                    None => break,
+                }
+            };
+            let scrape = Arc::new(scrape);
 
             // Resolve EVERY hash in the batch — even those with no DHT/cache
             // peers. The spawn task announces against the tracker list and
@@ -186,10 +329,19 @@ impl MetadataResolver {
                     .get(&hash)
                     .map(|e| e.value().clone())
                     .unwrap_or_default();
+                let skip_tracker_if_no_dht = Id20::from_str(&hash).ok().is_some_and(|id| {
+                    scrape.is_confirmed_zero_swarm(&id)
+                        || (job.attempt >= 2
+                            && job.source == "bep51"
+                            && scrape.is_confirmed_zero_seeders(&id))
+                });
 
-                let permit = match semaphore.clone().acquire_owned().await {
-                    Ok(p) => p,
-                    Err(_) => break,
+                let permit = tokio::select! {
+                    () = self.cancel.cancelled() => break,
+                    res = semaphore.clone().acquire_owned() => match res {
+                        Ok(p) => p,
+                        Err(_) => break,
+                    }
                 };
 
                 let pool = self.pool.clone();
@@ -201,6 +353,7 @@ impl MetadataResolver {
                 let peer_id = self.peer_id;
                 let tracker_discovery = self.tracker_discovery.clone();
                 let shared = self.shared.clone();
+                let bad_peers = bad_peers.clone();
 
                 tokio::spawn(async move {
                     let _permit = permit;
@@ -216,6 +369,8 @@ impl MetadataResolver {
                         timeout,
                         peer_id,
                         &tracker_discovery,
+                        &bad_peers,
+                        skip_tracker_if_no_dht,
                     )
                     .await
                     {
@@ -337,19 +492,15 @@ impl MetadataResolver {
             }
         }
 
+        producer_handle.abort();
         tracing::info!("metadata resolver stopped");
     }
+}
 
-    /// Atomically claim a fair batch of resolver work.
-    ///
-    /// Half of each batch is reserved for never-attempted live BEP 51
-    /// discoveries. Priority uploads are retained but capped at one quarter,
-    /// preventing a stale manual backlog from starving the crawler. The
-    /// remaining lane serves retries and other discovery sources. Unused
-    /// capacity in any lane flows to general non-upload work.
-    async fn claim_unresolved_batch(&self, limit: usize) -> Vec<ResolveJob> {
-        let (bep51_limit, upload_limit, general_limit) = fair_lane_limits(limit);
-        sqlx::query(
+/// Claim a fair batch of resolver work across live BEP 51, priority upload, and retry lanes.
+async fn claim_unresolved_batch(pool: &PgPool, limit: usize) -> Vec<ResolveJob> {
+    let (bep51_limit, upload_limit, general_limit) = fair_lane_limits(limit);
+    sqlx::query(
             "WITH \
              new_bep51 AS ( \
                SELECT info_hash FROM torrents \
@@ -412,7 +563,7 @@ impl MetadataResolver {
         .bind(upload_limit as i64)
         .bind(general_limit as i64)
         .bind(limit as i64)
-        .fetch_all(&self.pool)
+        .fetch_all(pool)
         .await
         .unwrap_or_default()
         .into_iter()
@@ -422,7 +573,105 @@ impl MetadataResolver {
             attempt: row.get("resolve_attempts"),
         })
         .collect()
+}
+
+async fn discover_and_merge_peers(
+    engine: &DhtEngine,
+    shared: &DhtSharedState,
+    dht_hashes: &[String],
+    all_hashes: &[String],
+) -> dashmap::DashMap<String, Vec<SocketAddr>> {
+    let discovered = engine.discover_peers(dht_hashes).await;
+
+    for hash in all_hashes {
+        let cached = shared.get_peers(hash);
+        if cached.is_empty() {
+            continue;
+        }
+        let cached_addrs: Vec<SocketAddr> = cached
+            .iter()
+            .filter_map(|(ip, port)| format!("{ip}:{port}").parse().ok())
+            .collect();
+        if cached_addrs.is_empty() {
+            continue;
+        }
+        match discovered.get_mut(hash) {
+            Some(mut existing) => {
+                let mut seen: std::collections::HashSet<SocketAddr> =
+                    existing.iter().copied().collect();
+                for addr in cached_addrs {
+                    if seen.insert(addr) {
+                        existing.push(addr);
+                    }
+                }
+            }
+            None => {
+                discovered.insert(hash.clone(), cached_addrs);
+            }
+        }
     }
+
+    discovered
+}
+
+/// Probe up to `limit` hashes against configured public trackers when DHT +
+/// cache returned zero peers for an entire batch, short-circuiting as soon as
+/// any hash yields peers so healthy-network batches aren't falsely stalled.
+async fn probe_tracker_peers(
+    tracker_discovery: &SharedTrackerDiscovery,
+    hash_strings: &[String],
+    discovered: &dashmap::DashMap<String, Vec<SocketAddr>>,
+    limit: usize,
+) -> usize {
+    use futures::stream::{self, StreamExt as FuturesStreamExt};
+
+    if !tracker_discovery.has_trackers() || limit == 0 {
+        return 0;
+    }
+
+    let targets: Vec<(String, Id20)> = hash_strings
+        .iter()
+        .filter_map(|hash| Id20::from_str(hash).ok().map(|id20| (hash.clone(), id20)))
+        .take(limit)
+        .collect();
+    let probe_count = targets.len();
+    if probe_count == 0 {
+        return 0;
+    }
+
+    let mut stream = stream::iter(targets.into_iter().map(|(hash, id20)| async move {
+        let peers = tracker_discovery
+            .discover_peers(id20, TRACKER_DISCOVERY_TIMEOUT)
+            .await;
+        (hash, peers)
+    }))
+    .buffer_unordered(probe_count);
+
+    while let Some((hash, peers)) = stream.next().await {
+        if !peers.is_empty() {
+            discovered.insert(hash, peers);
+            break;
+        }
+    }
+
+    probe_count
+}
+
+/// Release a claimed batch without consuming retry budget when a network/VPN outage is suspected.
+async fn release_claimed_batch(pool: &PgPool, info_hashes: &[String], backoff_secs: i64) {
+    if info_hashes.is_empty() {
+        return;
+    }
+    let _ = sqlx::query(
+        "UPDATE torrents \
+         SET resolve_attempts = GREATEST(0, resolve_attempts - 1), \
+             retry_after = NOW() + ($2 * INTERVAL '1 second') \
+         WHERE info_hash = ANY($1) AND resolved_at IS NULL",
+    )
+    .bind(info_hashes)
+    .bind(backoff_secs)
+    .execute(pool)
+    .await;
 }
 
 fn fair_lane_limits(limit: usize) -> (usize, usize, usize) {
@@ -591,28 +840,35 @@ async fn resolve_with_tracker_fallback(
     timeout_secs: u64,
     peer_id: Id20,
     tracker_discovery: &SharedTrackerDiscovery,
+    bad_peers: &BadPeerCache,
+    confirmed_zero_swarm: bool,
 ) -> Result<(FetchSuccess, usize), (FetchPeersError, usize)> {
-    if !initial_peers.is_empty() {
-        match fetch_metadata(hash, initial_peers, timeout_secs, peer_id).await {
-            Ok(ok) => Ok((ok, initial_peers.len())),
+    let prioritized_initial = bad_peers.prioritize_and_cap(initial_peers);
+    if !prioritized_initial.is_empty() {
+        match fetch_metadata(hash, &prioritized_initial, timeout_secs, peer_id, bad_peers).await {
+            Ok(ok) => Ok((ok, prioritized_initial.len())),
             Err(initial_err) => {
+                if prioritized_initial.len() >= SKIP_TRACKER_FALLBACK_DHT_PEERS {
+                    return Err((initial_err, prioritized_initial.len()));
+                }
                 let Ok(id20) = Id20::from_str(hash) else {
-                    return Err((initial_err, initial_peers.len()));
+                    return Err((initial_err, prioritized_initial.len()));
                 };
                 let tracker_peers = tracker_discovery
                     .discover_peers(id20, TRACKER_DISCOVERY_TIMEOUT)
                     .await;
                 let seen: std::collections::HashSet<SocketAddr> =
-                    initial_peers.iter().copied().collect();
-                let extra_peers: Vec<SocketAddr> = tracker_peers
+                    prioritized_initial.iter().copied().collect();
+                let extra_candidates: Vec<SocketAddr> = tracker_peers
                     .into_iter()
                     .filter(|addr| !seen.contains(addr))
                     .collect();
+                let extra_peers = bad_peers.prioritize_and_cap(&extra_candidates);
                 if extra_peers.is_empty() {
-                    return Err((initial_err, initial_peers.len()));
+                    return Err((initial_err, prioritized_initial.len()));
                 }
-                let total_peers = initial_peers.len() + extra_peers.len();
-                match fetch_metadata(hash, &extra_peers, timeout_secs, peer_id).await {
+                let total_peers = prioritized_initial.len() + extra_peers.len();
+                match fetch_metadata(hash, &extra_peers, timeout_secs, peer_id, bad_peers).await {
                     Ok((meta, hp, ht, mut prior)) => {
                         prior.merge(initial_err.summary);
                         Ok(((meta, hp, ht, prior), total_peers))
@@ -624,6 +880,14 @@ async fn resolve_with_tracker_fallback(
                 }
             }
         }
+    } else if confirmed_zero_swarm {
+        Err((
+            fetch_error(
+                std::io::ErrorKind::AddrNotAvailable,
+                format!("no peers available for {hash} (confirmed zero swarm via batch scrape)"),
+            ),
+            0,
+        ))
     } else {
         let tracker_peers = if let Ok(id20) = Id20::from_str(hash) {
             tracker_discovery
@@ -632,8 +896,9 @@ async fn resolve_with_tracker_fallback(
         } else {
             Vec::new()
         };
-        let total_peers = tracker_peers.len();
-        fetch_metadata(hash, &tracker_peers, timeout_secs, peer_id)
+        let prioritized_tracker = bad_peers.prioritize_and_cap(&tracker_peers);
+        let total_peers = prioritized_tracker.len();
+        fetch_metadata(hash, &prioritized_tracker, timeout_secs, peer_id, bad_peers)
             .await
             .map(|ok| (ok, total_peers))
             .map_err(|err| (err, total_peers))
@@ -648,6 +913,7 @@ async fn fetch_metadata(
     peers: &[SocketAddr],
     timeout_secs: u64,
     peer_id: Id20,
+    bad_peers: &BadPeerCache,
 ) -> Result<
     (
         ResolvedMeta,
@@ -673,11 +939,25 @@ async fn fetch_metadata(
     let timeout = Duration::from_secs(timeout_secs.max(1));
     let cfg = FetchConfig {
         connect_timeout: indexarr_resolver_v2::DEFAULT_CONNECT_TIMEOUT.min(timeout),
+        handshake_timeout: indexarr_resolver_v2::DEFAULT_HANDSHAKE_TIMEOUT.min(timeout),
         timeout,
         max_metadata_size: MAX_METADATA_SIZE,
     };
 
-    let fetched = fetch_from_peers(id, peers, peer_id, cfg, DEFAULT_MAX_CONCURRENT_PEERS).await?;
+    let fetched =
+        match fetch_from_peers(id, peers, peer_id, cfg, DEFAULT_MAX_CONCURRENT_PEERS).await {
+            Ok(fetched) => {
+                bad_peers.record_failures(&fetched.failed_peers);
+                if let Some(winner) = fetched.winning_peer {
+                    bad_peers.record_success(winner);
+                }
+                fetched
+            }
+            Err(err) => {
+                bad_peers.record_failures(&err.failed_peers);
+                return Err(err);
+            }
+        };
 
     let meta = parse_info_dict(&fetched.bytes).map_err(|e| FetchPeersError {
         last: indexarr_resolver_v2::ResolverError::Connect(std::io::Error::new(
@@ -689,6 +969,7 @@ async fn fetch_metadata(
             other: 1,
             ..Default::default()
         },
+        failed_peers: Vec::new(),
     })?;
     Ok((
         meta,
@@ -702,6 +983,7 @@ fn fetch_error(kind: std::io::ErrorKind, message: String) -> FetchPeersError {
     FetchPeersError {
         last: indexarr_resolver_v2::ResolverError::Connect(std::io::Error::new(kind, message)),
         summary: PeerFailureSummary::default(),
+        failed_peers: Vec::new(),
     }
 }
 
@@ -929,8 +1211,57 @@ fn file_extension(path: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        fair_lane_limits, file_extension, retry_delay_secs, sanitize_pg_text, should_mark_no_peers,
+        BadPeerCache, MAX_PEERS_PER_HASH, claim_batch_limit, fair_lane_limits, file_extension,
+        is_suspected_network_outage, outage_backoff_secs, retry_delay_secs, sanitize_pg_text,
+        should_mark_no_peers,
     };
+    use std::net::SocketAddr;
+
+    #[test]
+    fn bad_peer_cache_deprioritizes_bad_peers_caps_and_forgives_success() {
+        let cache = BadPeerCache::default();
+        let bad: SocketAddr = "198.51.100.1:6881".parse().unwrap();
+        for _ in 0..3 {
+            cache.record_failures(&[bad]);
+        }
+
+        let mut peers = vec![bad];
+        for i in 10..26 {
+            peers.push(format!("198.51.100.{i}:6881").parse().unwrap());
+        }
+        let filtered = cache.prioritize_and_cap(&peers);
+        assert_eq!(filtered.len(), MAX_PEERS_PER_HASH);
+        assert!(!filtered.contains(&bad));
+
+        // When fewer than 4 fresh peers exist, bad peers still backfill up to 4.
+        let fresh: SocketAddr = "198.51.100.2:6881".parse().unwrap();
+        assert_eq!(cache.prioritize_and_cap(&[bad, fresh]), vec![fresh, bad]);
+
+        // Winning peer is forgiven immediately.
+        cache.record_success(bad);
+        assert_eq!(cache.prioritize_and_cap(&[bad, fresh]), vec![bad, fresh]);
+    }
+
+    #[test]
+    fn claim_batch_limit_clamps_to_max_batch() {
+        assert_eq!(claim_batch_limit(0), 1);
+        assert_eq!(claim_batch_limit(32), 32);
+        assert_eq!(claim_batch_limit(128), 128);
+        assert_eq!(claim_batch_limit(512), 128);
+    }
+
+    #[test]
+    fn outage_circuit_breaker_triggers_only_on_full_empty_batches() {
+        assert!(!is_suspected_network_outage(15, 0));
+        assert!(is_suspected_network_outage(16, 0));
+        assert!(is_suspected_network_outage(128, 0));
+        assert!(!is_suspected_network_outage(128, 1));
+        assert_eq!(outage_backoff_secs(1), 2);
+        assert_eq!(outage_backoff_secs(2), 10);
+        assert_eq!(outage_backoff_secs(3), 20);
+        assert_eq!(outage_backoff_secs(4), 30);
+        assert_eq!(outage_backoff_secs(10), 30);
+    }
 
     #[test]
     fn fair_scheduler_reserves_live_and_upload_lanes() {

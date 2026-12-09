@@ -3,12 +3,17 @@ use sqlx::postgres::PgPoolOptions;
 
 use crate::config::Settings;
 
+/// Scale PostgreSQL pool capacity with resolver concurrency while keeping connections bounded.
+pub fn pool_max_connections(resolve_workers: u32) -> u32 {
+    (resolve_workers / 6).clamp(30, 80)
+}
+
 /// Initialize the PostgreSQL connection pool and run migrations.
 pub async fn init_db(settings: &Settings) -> Result<PgPool, sqlx::Error> {
     let pool = PgPoolOptions::new()
-        .max_connections(30)
+        .max_connections(pool_max_connections(settings.resolve_workers))
         .min_connections(2)
-        .acquire_timeout(std::time::Duration::from_secs(10))
+        .acquire_timeout(std::time::Duration::from_secs(15))
         .connect(&settings.effective_db_url())
         .await?;
 
@@ -473,3 +478,16 @@ UPDATE torrents
 SET search_vector = to_tsvector('english', coalesce(name, ''))
 WHERE search_vector IS NULL AND name IS NOT NULL;
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::pool_max_connections;
+
+    #[test]
+    fn pool_max_connections_scales_with_workers_within_bounds() {
+        assert_eq!(pool_max_connections(20), 30);
+        assert_eq!(pool_max_connections(128), 30);
+        assert_eq!(pool_max_connections(384), 64);
+        assert_eq!(pool_max_connections(1000), 80);
+    }
+}
