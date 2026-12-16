@@ -16,7 +16,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::DhtSharedState;
 use crate::engine::DhtEngine;
-use crate::tracker_announce::SharedTrackerDiscovery;
+use crate::tracker_announce::{BatchScrapeResult, SharedTrackerDiscovery};
 
 /// Metadata resolver — fetches torrent metadata via BEP 9 and runs content pipeline.
 pub struct MetadataResolver {
@@ -59,6 +59,7 @@ const OUTAGE_TRACKER_PROBE_COUNT: usize = 8;
 const OUTAGE_INITIAL_BACKOFF_SECS: u64 = 2;
 const OUTAGE_BACKOFF_BASE_SECS: u64 = 10;
 const OUTAGE_BACKOFF_MAX_SECS: u64 = 30;
+const MAX_CONSECUTIVE_OUTAGE_RELEASES: u32 = 5;
 
 fn claim_batch_limit(workers: usize) -> usize {
     workers.clamp(1, MAX_CLAIM_BATCH)
@@ -66,6 +67,23 @@ fn claim_batch_limit(workers: usize) -> usize {
 
 fn is_suspected_network_outage(batch_len: usize, discovered_hashes: usize) -> bool {
     batch_len >= OUTAGE_MIN_BATCH_SIZE && discovered_hashes == 0
+}
+
+/// A batch only counts as an outage when UDP trackers were actually queried and
+/// none answered, DHT found nothing, and we have not already released the batch
+/// stream too many times in a row. Without queried trackers (none configured,
+/// HTTP-only) or after the cap, dead hashes must consume `resolve_attempts` so
+/// they reach `max_attempts` instead of being retried forever.
+fn should_release_as_outage(
+    batch_len: usize,
+    discovered_hashes: usize,
+    scrape: &BatchScrapeResult,
+    consecutive_outages: u32,
+) -> bool {
+    is_suspected_network_outage(batch_len, discovered_hashes)
+        && scrape.queried_trackers > 0
+        && scrape.responding_trackers == 0
+        && consecutive_outages < MAX_CONSECUTIVE_OUTAGE_RELEASES
 }
 
 fn outage_backoff_secs(consecutive_outages: u32) -> u64 {
@@ -266,9 +284,12 @@ impl MetadataResolver {
                         )
                     } => res,
                 };
-                if is_suspected_network_outage(batch.len(), discovered.len())
-                    && scrape.responding_trackers == 0
-                {
+                if should_release_as_outage(
+                    batch.len(),
+                    discovered.len(),
+                    &scrape,
+                    consecutive_outages,
+                ) {
                     let probed_trackers = tokio::select! {
                         () = producer_cancel.cancelled() => break,
                         probed = probe_tracker_peers(
@@ -1212,7 +1233,7 @@ fn file_extension(path: &str) -> Option<String> {
 mod tests {
     use super::{
         BadPeerCache, MAX_PEERS_PER_HASH, claim_batch_limit, fair_lane_limits, file_extension,
-        is_suspected_network_outage, outage_backoff_secs, retry_delay_secs, sanitize_pg_text,
+        is_suspected_network_outage, outage_backoff_secs, should_release_as_outage, retry_delay_secs, sanitize_pg_text,
         should_mark_no_peers,
     };
     use std::net::SocketAddr;
@@ -1248,6 +1269,26 @@ mod tests {
         assert_eq!(claim_batch_limit(32), 32);
         assert_eq!(claim_batch_limit(128), 128);
         assert_eq!(claim_batch_limit(512), 128);
+    }
+
+    #[test]
+    fn all_dead_batch_without_udp_trackers_is_not_an_outage() {
+        // No UDP trackers queried: scrape is default (0 queried, 0 responding).
+        let none = crate::tracker_announce::BatchScrapeResult::default();
+        assert!(!should_release_as_outage(128, 0, &none, 0));
+        // Trackers queried but silent: genuine suspected outage...
+        let silent = crate::tracker_announce::BatchScrapeResult {
+            queried_trackers: 3,
+            ..Default::default()
+        };
+        assert!(should_release_as_outage(128, 0, &silent, 0));
+        // ...but releases are capped so attempts are eventually consumed.
+        assert!(!should_release_as_outage(
+            128,
+            0,
+            &silent,
+            super::MAX_CONSECUTIVE_OUTAGE_RELEASES
+        ));
     }
 
     #[test]
