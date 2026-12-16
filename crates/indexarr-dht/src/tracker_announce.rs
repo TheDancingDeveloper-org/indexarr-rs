@@ -217,6 +217,7 @@ impl TrackerDiscovery {
         if addrs.is_empty() {
             return BatchScrapeResult::default();
         }
+        let queried_trackers = addrs.len();
 
         let futs = addrs.into_iter().flat_map(|addr| {
             info_hashes
@@ -230,7 +231,10 @@ impl TrackerDiscovery {
         let results = futures::future::join_all(futs).await;
 
         let mut responding_addrs = HashSet::new();
-        let mut summary = BatchScrapeResult::default();
+        let mut summary = BatchScrapeResult {
+            queried_trackers,
+            ..BatchScrapeResult::default()
+        };
         for (addr, chunk, res) in results.into_iter().flatten() {
             responding_addrs.insert(addr);
             for (i, (seeders, leechers)) in res.into_iter().enumerate() {
@@ -331,6 +335,8 @@ impl TrackerDiscovery {
 /// Aggregate BEP 15 UDP scrape counts across all responding trackers for a batch.
 #[derive(Debug, Default, Clone)]
 pub struct BatchScrapeResult {
+    /// UDP trackers actually queried; 0 means no scrape was attempted.
+    pub queried_trackers: usize,
     pub responding_trackers: usize,
     pub counts: HashMap<Id20, (u32, u32)>,
 }
@@ -551,12 +557,14 @@ mod tests {
         counts.insert(h1, (0, 0));
         counts.insert(h2, (3, 2));
         let single_tracker = BatchScrapeResult {
+            queried_trackers: 1,
             responding_trackers: 1,
             counts: counts.clone(),
         };
         assert!(!single_tracker.is_confirmed_zero_swarm(&h1));
 
         let multi_tracker = BatchScrapeResult {
+            queried_trackers: 2,
             responding_trackers: 2,
             counts,
         };
@@ -569,6 +577,7 @@ mod tests {
         let mut counts2 = HashMap::new();
         counts2.insert(leech_only, (0, 4));
         let leech_res = BatchScrapeResult {
+            queried_trackers: 2,
             responding_trackers: 2,
             counts: counts2,
         };
